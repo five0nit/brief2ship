@@ -1,13 +1,15 @@
 from __future__ import annotations
 
+import io
 import threading
 import time
 import unittest
 from email.message import Message
+from http.client import IncompleteRead
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from brief2ship.discovery_http import DiscoveryHttpClient, DiscoverySourceError
+from brief2ship.discovery_http import DiscoveryHttpClient, DiscoveryHttpStatusError, DiscoverySourceError
 
 
 class RedirectHandler(BaseHTTPRequestHandler):
@@ -50,7 +52,87 @@ class SlowEmptyOpener:
         return SlowEmptyResponse()
 
 
+class BytesResponse(io.BytesIO):
+    def __init__(self, body, status):
+        super().__init__(body)
+        self.headers = Message()
+        self.status = status
+        self.url = "https://pypi.org/simple/"
+
+
 class DiscoveryHttpTests(unittest.TestCase):
+    def response_client(self, body, *, declared_length=None, status=200):
+        response = BytesResponse(body, status)
+        if declared_length is not None:
+            response.headers["Content-Length"] = str(declared_length)
+        client = DiscoveryHttpClient(timeout=2)
+        client._opener.open = lambda *args, **kwargs: response
+        return client, response
+
+    def test_stream_consumer_receives_bytes_without_body_buffering(self):
+        client, response = self.response_client(b"abcdef", declared_length=6)
+        chunks = []
+        payload = client.request(response.url, on_chunk=chunks.append)
+        self.assertEqual(b"abcdef", b"".join(chunks))
+        self.assertEqual(b"", payload.body)
+        self.assertTrue(response.closed)
+
+    def test_oversized_stream_exposes_only_capped_prefix_then_fails_closed(self):
+        for declared in (None, 50_019_522):
+            with self.subTest(declared=declared):
+                client, response = self.response_client(b"abcdef", declared_length=declared)
+                chunks = []
+                with self.assertRaisesRegex(DiscoverySourceError, "byte cap of 4"):
+                    client.request(response.url, max_bytes=4, on_chunk=chunks.append)
+                self.assertEqual(b"abcd", b"".join(chunks))
+                self.assertTrue(response.closed)
+
+    def test_buffered_request_still_rejects_oversized_declared_length_before_read(self):
+        client, response = self.response_client(b"abcdef", declared_length=50_019_522)
+        with patch.object(response, "read1", side_effect=AssertionError("must not read")):
+            with self.assertRaisesRegex(DiscoverySourceError, "cap is 50000000"):
+                client.request(response.url, max_bytes=50_000_000)
+        self.assertTrue(response.closed)
+
+    def test_premature_eof_is_not_success_even_after_valid_prefix(self):
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                client, response = self.response_client(b"abc", declared_length=5)
+                with self.assertRaisesRegex(DiscoverySourceError, "incomplete response"):
+                    client.request(response.url, on_chunk=(lambda chunk: None) if streaming else None)
+                self.assertTrue(response.closed)
+
+    def test_incomplete_chunked_response_is_wrapped_and_closed(self):
+        client, response = self.response_client(b"")
+        with patch.object(response, "read1", side_effect=IncompleteRead(b"prefix", 100)):
+            with self.assertRaisesRegex(DiscoverySourceError, "response read failed"):
+                client.request(response.url, on_chunk=lambda chunk: None)
+        self.assertTrue(response.closed)
+
+    def test_http_status_is_typed_without_consuming_error_body(self):
+        client, response = self.response_client(b"error", status=404)
+        chunks = []
+        with self.assertRaises(DiscoveryHttpStatusError) as error:
+            client.request(response.url, on_chunk=chunks.append)
+        self.assertEqual(404, error.exception.status)
+        self.assertEqual([], chunks)
+        self.assertTrue(response.closed)
+
+    def test_stream_consumer_time_counts_toward_request_deadline(self):
+        client, response = self.response_client(b"abc")
+        client.timeout = 0.01
+        with self.assertRaisesRegex(DiscoverySourceError, "total timeout"):
+            client.request(response.url, on_chunk=lambda chunk: time.sleep(0.02))
+        self.assertTrue(response.closed)
+
+    def test_consumer_failure_closes_response(self):
+        client, response = self.response_client(b"abc")
+        def fail(chunk):
+            raise ValueError("fixture parser failed")
+        with self.assertRaisesRegex(ValueError, "fixture parser failed"):
+            client.request(response.url, on_chunk=fail)
+        self.assertTrue(response.closed)
+
     def test_redirects_are_rejected_not_followed(self):
         RedirectHandler.target_requests = 0
         server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)

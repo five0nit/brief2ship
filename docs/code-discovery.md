@@ -73,11 +73,17 @@ errors and warnings. Source ranks are tie-breakers, never raw cross-registry
 relevance comparisons. Later providers still share the total wall-clock budget;
 source failures and truncation must remain visible.
 
+For a fully inspected local project, a simple numeric `requires-python` bound
+in the named root project is evidence for Python, not version compatibility.
+Nested examples, language guesses and package repository scans do not count.
+
 Missing dependency metadata stays unknown. PyPI absent/null/malformed declarations
 are not an observed empty list. For npm, an absent `dependencies` field in an
 actually retrieved version document is contract-confirmed zero; a missing version
 document, failed hydration or malformed dependency field is unknown. Scores do
-not credit an unknown count as verified dependency-free.
+not credit an unknown count as verified dependency-free. A zero declaration
+is shown as evidence, not proof that system, optional or dynamic dependencies
+are absent. A positive count contradicts a dependency-free requirement.
 
 Package identity remains separate from repository evidence. `repository_evidence`
 records repository-level metadata merged into package leads. Repository-wide
@@ -94,7 +100,10 @@ The normalizer accepts supported identifiers and exact canonical MIT grant text
 with whitespace and exact title variations. **Free-form copyright notices are
 recognized, not automatically approved**: `license_body_match=MIT` records a
 complete body, but `normalized_license=null` and `license_review_required=true`
-prevent reuse authorization. Arbitrary holder names and hidden conditions cannot
+prevent reuse authorization. With no independent blocker this means
+`recommendation=inconclusive`, `recommendation_status=review-required` and a
+manual check, not an allowlist rejection. A separate failure (for example,
+an archived repository) still blocks use. Arbitrary holder names and hidden conditions cannot
 be distinguished reliably by a regex; there is no holder allowlist or vocabulary
 denylist. This deliberately requires review for ordinary copyright-bearing MIT
 files too. Modified/truncated grants and unknown identifiers remain blocked from
@@ -126,6 +135,16 @@ Candidate disposition thresholds retain the raw component contract. Run-level
 selection additionally requires static inspection and successful source
 collection. `recommendation_status`, `required_checks`, `hard_blockers`, coverage
 and per-component evidence must be read alongside the score.
+
+## Local identities
+
+Local checkouts are separate from registry and GitHub observations, even if
+all share one origin. Filesystem aliases collapse; distinct case-sensitive
+paths retain their case. For inspected local rows `canonical_id` includes
+the file URI, base commit if known, and `inspection.snapshot_sha256` when
+available. Compare the digest before reusing evidence; it covers bounded
+inspection inputs, not a full source archive. A null `worktree_dirty` means
+unknown, never clean. A missing digest is marked `observed-unpinned`.
 
 ## Repository inspection and complete receipts
 
@@ -188,7 +207,10 @@ candidate tests ran. Native Windows onboarding does not claim Bubblewrap support
 - **GitHub:** public repositories with license/activity, stars, forks, watchers,
   contributor and issue evidence where available. **Private results are filtered**
   even when an optional `GH_TOKEN` or `GITHUB_TOKEN` is present.
-- **PyPI:** bounded name-index discovery and project JSON, not full-text semantic package search.
+- **PyPI:** exact package JSON first for package names. Topic queries use
+  the Simple JSON index with a bounded HTML fallback (50,000,000 bytes per
+  response). Incomplete index observations stay partial and are not cached.
+  Try an exact name instead of repeatedly resuming a byte-limit failure.
 - **npm:** package search and version-specific detail hydration.
 - **crates.io:** relevant Rust crate metadata and dependency evidence.
 - **Hugging Face:** model, dataset and Space metadata; gated/disabled artifacts remain blocked.

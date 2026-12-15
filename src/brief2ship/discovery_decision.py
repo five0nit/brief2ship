@@ -77,7 +77,10 @@ def decide(candidates: list[Candidate], sources: list[SourceReceipt]) -> Decisio
     )]
     if missing:
         outcome.incomplete_reasons = [
-            f"{item.name}: static inspection, license or supported negative evidence incomplete" for item in missing
+            (f"{item.name}: manual license review required before reuse"
+             if item.license_review_required else
+             f"{item.name}: static inspection, license or supported negative evidence incomplete")
+            for item in missing
         ]
         outcome.reason = "no inspected reusable candidate; remaining evidence is insufficient for build-clean"
         return outcome

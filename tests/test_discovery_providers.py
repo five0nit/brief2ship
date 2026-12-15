@@ -7,6 +7,7 @@ from pathlib import Path
 
 from brief2ship.discovery_http import (
     DiscoveryHttpClient,
+    DiscoveryHttpStatusError,
     DiscoverySourceError,
     HttpPayload,
 )
@@ -31,6 +32,8 @@ class FakeClient(DiscoveryHttpClient):
 
     def get_json(self, url, *, headers=None, max_bytes=5_000_000):  # noqa: ARG002
         self.requested_json.append(url)
+        if url.startswith("https://pypi.org/pypi/") and url not in self.routes:
+            raise DiscoveryHttpStatusError(404, url)
         value = self.routes[url]
         if isinstance(value, DiscoverySourceError):
             raise value

@@ -147,6 +147,11 @@ def _check_requirement(candidate: Candidate, requirement: str) -> RequirementChe
             exclusive = _REQUIREMENT_ALIASES.get(exclusive, exclusive)
             if exclusive in family and exclusive != target:
                 negative.append(evidence)
+        inspection = candidate.inspection
+        if (target == "python" and candidate.source == "local" and inspection
+                and inspection.status == "inspected" and inspection.snapshot_sha256 and inspection.root_requires_python):
+            positive.append(f"root pyproject.toml declares requires-python: {inspection.root_requires_python}; "
+                            "version compatibility unverified")
         ecosystem_runtime = {"pypi": "python", "npm": "javascript", "crates": "rust"}
         if ecosystem_runtime.get(candidate.source) == target:
             positive.append(f"package ecosystem: {candidate.source} ({target}); version compatibility unverified")
@@ -172,8 +177,10 @@ def _check_requirement(candidate: Candidate, requirement: str) -> RequirementChe
         if normalized in {"dependency-free", "zero-dependency", "no-dependency", "no dependencies", "without dependencies"}:
             if candidate.dependency_count is not None and candidate.dependency_count > 0:
                 negative.append(f"declared dependency count: {candidate.dependency_count}")
-            # Zero declared dependencies do not establish the absence of optional,
-            # system, or dynamically loaded dependencies.
+            elif candidate.dependency_count == 0:
+                return RequirementCheck(requirement, "unknown", [
+                    "declared dependency count: 0; optional, system and dynamic dependencies unverified"
+                ])
     if positive and negative:
         return RequirementCheck(requirement, "unknown", ["conflicting declarations require review", *positive, *negative])
     if negative:
@@ -411,7 +418,11 @@ def recommend(candidate: Candidate) -> str:
         return "reject"
     if candidate.deprecated or candidate.gated or candidate.disabled:
         return "reject"
-    if license_missing or license_incompatible or candidate.vulnerabilities or security < 6:
+    if candidate.vulnerabilities:
+        return "reject"
+    if candidate.license_review_required:
+        return "inconclusive"
+    if license_missing or license_incompatible or security < 6:
         return "reject"
     if total < 45:
         return "inconclusive"
@@ -490,7 +501,7 @@ def _recommendation_receipt(candidate: Candidate) -> None:
         blockers.append("artifact is disabled")
     if not candidate.license:
         blockers.append("license missing or ambiguous")
-    elif not is_permissive_license(candidate.normalized_license):
+    elif not candidate.license_review_required and not is_permissive_license(candidate.normalized_license):
         blockers.append("license is outside the default permissive allowlist")
     if candidate.vulnerabilities:
         blockers.append("OSV findings require severity and remediation review")
@@ -500,6 +511,11 @@ def _recommendation_receipt(candidate: Candidate) -> None:
         blockers.append(f"sandboxed tests reported {receipt.status}")
     if not inspection or inspection.status != "inspected":
         checks.append("static repository inspection not completed")
+    if candidate.source == "local" and inspection and inspection.status == "inspected":
+        if not inspection.snapshot_sha256:
+            checks.append("local snapshot unpinned; verify inspected files before reuse")
+        elif inspection.worktree_dirty is not False:
+            checks.append("verify local snapshot; commit alone does not establish inspected contents")
     if not candidate.vulnerabilities_checked:
         checks.append("exact package-version OSV evidence unavailable")
     if not receipt or receipt.status != "passed":
@@ -517,6 +533,8 @@ def _recommendation_receipt(candidate: Candidate) -> None:
     candidate.required_checks = list(dict.fromkeys(checks))
     if blockers:
         candidate.recommendation_status = "blocked"
+    elif candidate.license_review_required:
+        candidate.recommendation_status = "review-required"
     elif candidate.recommendation in _REUSE_RECOMMENDATIONS:
         candidate.recommendation_status = "ready" if not checks else "provisional"
     else:
@@ -529,6 +547,11 @@ def _canonical_id(candidate: Candidate) -> str:
     if candidate.source == "huggingface":
         return f"huggingface:{candidate.name.lower()}@{candidate.version or 'observed'}"
     commit = candidate.inspection.commit if candidate.inspection else None
+    if candidate.source == "local":
+        # The file URI comes from the resolved local path, not the origin.
+        digest = candidate.inspection.snapshot_sha256 if candidate.inspection else None
+        snapshot = f"sha256:{digest}" if digest else "observed-unpinned"
+        return f"local:{candidate.url}@{commit or 'no-commit'}:{snapshot}"
     repository = (candidate.repository_url or candidate.url).lower().rstrip("/")
     return f"repo:{repository}@{commit or 'observed-unpinned'}"
 

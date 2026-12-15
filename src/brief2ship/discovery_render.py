@@ -51,6 +51,9 @@ def summary_payload(result: DiscoveryResult, output_dir: Path) -> dict:
         "selected_commit": selected.inspection.commit if selected and selected.inspection else None,
         "source_observed_at": result.config.get("source_observed_at", {}),
         "top_candidate": _safe(top.name) if top else None,
+        "top_candidate_status": top.recommendation_status if top else None,
+        "top_snapshot_sha256": top.inspection.snapshot_sha256 if top and top.inspection else None,
+        "top_worktree_dirty": top.inspection.worktree_dirty if top and top.inspection else None,
         "score": score.total if score else None,
         "decision_score": score.decision_score if score else None,
         "coverage": score.coverage if score else None,
@@ -67,8 +70,16 @@ def summary_payload(result: DiscoveryResult, output_dir: Path) -> dict:
         } for item in result.sources],
         "receipts": {kind: str(output_dir / f"discovery.{extension}") for kind, extension in (("markdown", "md"), ("json", "json"))},
     }
-    if result.discovery_status != "complete":
+    size_limited = any(
+        item.source == "pypi" and "cap" in (item.error or "").lower() and "byte" in (item.error or "").lower()
+        for item in result.sources
+    )
+    if size_limited:
+        next_action = "PyPI size limit reached. Try an exact package name or review the index limit; retry alone cannot fix it."
+    elif result.discovery_status != "complete":
         next_action = "Retry failed sources with --resume and the same query/source scope; review checkpoint freshness."
+    elif result.decision_status == "inconclusive" and top and top.recommendation_status == "review-required":
+        next_action = "Review the complete license including surrounding text; neither reuse nor build-clean is authorized."
     elif result.decision_status == "inconclusive":
         next_action = "Review missing evidence, refine the query or increase --inspect-top; no build decision is authorized."
     elif result.decision_status == "provisional":
@@ -99,6 +110,10 @@ def render_discovery_text(result: DiscoveryResult, output_dir: Path) -> str:
     for label, key in (("Version", "selected_version"), ("Commit", "selected_commit")):
         if payload[key]:
             lines.append(f"{label}: {_safe(payload[key])}")
+    if payload["top_snapshot_sha256"]:
+        lines.append(f"Top inspected snapshot (SHA-256): {payload['top_snapshot_sha256']}")
+        dirty = payload["top_worktree_dirty"]
+        lines.append(f"Top worktree dirty: {dirty if dirty is not None else 'unknown'}")
     for source, observed_at in sorted(payload["source_observed_at"].items()):
         lines.append(f"Observed {_safe(source)}: {_safe(observed_at)}")
     for check in payload["required_checks"]:
@@ -218,6 +233,8 @@ def render_discovery_markdown(result: DiscoveryResult) -> str:
                     f"- Inspection: {_code(candidate.inspection.status)}",
                     f"- Clone: {_code(candidate.inspection.clone_path or 'not cloned')}",
                     f"- Commit: {_code(candidate.inspection.commit or 'unknown')}",
+                    f"- Inspected snapshot SHA-256: {_code(candidate.inspection.snapshot_sha256 or 'unavailable')}",
+                    f"- Worktree dirty: {_code(candidate.inspection.worktree_dirty if candidate.inspection.worktree_dirty is not None else 'unknown')}",
                     f"- Manifests: {_code(', '.join(candidate.inspection.manifest_files) or 'none')}",
                     f"- Test files: `{len(candidate.inspection.test_files)}`",
                     f"- CI files: `{len(candidate.inspection.ci_files)}`",

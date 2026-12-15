@@ -30,6 +30,17 @@ class ReleaseContractTests(unittest.TestCase):
         ):
             self.assertIn(f"Brief2ShipBot/{version}", path.read_text(encoding="utf-8"))
 
+    def test_live_smoke_runs_on_verified_wheel_before_publisher_handoff(self):
+        workflow = (ROOT / ".github/workflows/publish-pypi.yml").read_text(encoding="utf-8")
+        live = workflow.index("scripts/smoke-live-discovery.py --installed")
+        self.assertLess(workflow.index("scripts/verify-release-assets.py"), live)
+        self.assertLess(workflow.index("scripts/smoke-installed.py"), live)
+        self.assertLess(live, workflow.index("actions/upload-artifact"))
+        self.assertTrue((ROOT / "scripts/smoke-live-discovery.py").is_file())
+        ci = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        self.assertIn("github.event_name == 'workflow_dispatch'", ci)
+        self.assertLess(ci.index("scripts/smoke-installed.py"), ci.index("scripts/smoke-live-discovery.py --installed"))
+
     def test_console_entrypoint_and_zero_core_dependencies(self):
         configuration = tomllib.loads(
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")

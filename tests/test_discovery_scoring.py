@@ -406,7 +406,15 @@ SOFTWARE.'''
         self.assertIsNone(candidate.normalized_license)
         self.assertEqual("MIT", candidate.license_body_match)
         self.assertTrue(candidate.license_review_required)
-        self.assertTrue(any("license" in blocker for blocker in candidate.hard_blockers))
+        self.assertEqual("inconclusive", candidate.recommendation)
+        self.assertEqual("review-required", candidate.recommendation_status)
+        self.assertFalse(candidate.hard_blockers)
+        self.assertTrue(any("review free-form" in check for check in candidate.required_checks))
+        candidate.archived = True
+        score_candidate("robots package discovery", candidate)
+        self.assertEqual("reject", candidate.recommendation)
+        self.assertEqual("blocked", candidate.recommendation_status)
+        self.assertEqual(["repository is archived"], candidate.hard_blockers)
 
     def test_high_health_unrelated_utility_does_not_crowd_relevant_lead(self):
         candidates = [

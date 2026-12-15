@@ -48,6 +48,11 @@ def main() -> int:
         own = next(c for c in receipt["evaluated_candidates"] if Path(c["local_path"]).resolve() == ROOT)
         if own["license_body_match"] != "MIT" or not own["license_review_required"] or own["normalized_license"] is not None:
             raise RuntimeError("installed package lost license recognition or failed to keep it separate from authority")
+        if own["recommendation_status"] != "review-required" or own["hard_blockers"]:
+            raise RuntimeError("manual license review misreported as rejection or clearance")
+        digest = own["inspection"]["snapshot_sha256"]
+        if not digest or digest not in own["canonical_id"]:
+            raise RuntimeError("installed local evidence lacks inspected snapshot identity")
         print(json.dumps({"package": package, "entrypoint": str(entrypoint), "decision": summary["decision"],
                           "decision_status": summary["decision_status"], "license_body_match": own["license_body_match"],
                           "schema": receipt["schema_version"], "passed": True}, indent=2))

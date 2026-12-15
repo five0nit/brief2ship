@@ -49,6 +49,12 @@ jobs:
           python scripts/verify-release-assets.py \
             --directory dist \
             --version '${{ steps.names.outputs.version }}'
+      - name: Check live discovery with the exact verified wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/release-check"
+          "$RUNNER_TEMP/release-check/bin/python" -m pip install --no-index --no-deps 'dist/${{ steps.names.outputs.wheel }}'
+          "$RUNNER_TEMP/release-check/bin/python" scripts/smoke-installed.py
+          "$RUNNER_TEMP/release-check/bin/python" scripts/smoke-live-discovery.py --installed --output "$RUNNER_TEMP/brief2ship-live"
       - name: Preserve verified distributions for isolated publisher
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

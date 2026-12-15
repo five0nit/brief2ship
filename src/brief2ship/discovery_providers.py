@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import gzip
 import json
 import math
@@ -14,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
-from .discovery_http import DiscoveryHttpClient, DiscoverySourceError
+from .discovery_http import DiscoveryHttpClient, DiscoveryHttpStatusError, DiscoverySourceError
 from .discovery_models import Candidate, SourceReceipt
 from .discovery_query import plan_query
 
@@ -24,7 +25,8 @@ _OSV_API = "https://api.osv.dev/v1/query"
 _NAME_STOPWORDS = {"a", "an", "and", "for", "of", "or", "the", "to", "with"}
 
 # These are discovery leads, not endorsements or inferred package evidence.
-# A hint must occur in the observed Simple index and its JSON must be fetched.
+# Normally hints must occur in the Simple index. If that index is incomplete,
+# bounded direct JSON lookups may verify hints instead; coverage stays partial.
 _PYPI_PACKAGE_HINTS = (
     ("web scraping", ({"web", "html"}, {"scraper", "scraping", "crawler", "crawling", "extraction"}),
      ("scrapy", "beautifulsoup4", "trafilatura")),
@@ -36,10 +38,14 @@ _PYPI_PACKAGE_HINTS = (
      ("pypdf", "pdfplumber", "pymupdf")),
     ("tabular data", ({"tabular", "dataframe", "dataframes"},),
      ("pandas", "polars")),
+    ("retry and backoff", ({"retry", "retries", "retrying"}, {"backoff", "exponential"}),
+     ("tenacity", "backoff", "retrying")),
 )
 _PYPI_HINT_LIMIT = 6
 _PYPI_DETAIL_LIMIT = 60
 _PYPI_DESCRIPTION_CHARS = 16_384
+_PYPI_INDEX_BYTES = 50_000_000
+_PYPI_NAME_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,198}[A-Za-z0-9])?\Z")
 _PYPI_GENERIC_TERMS = {
     "app", "apps", "application", "applications", "framework", "frameworks",
     "library", "libraries", "module", "modules", "package", "packages",
@@ -63,21 +69,57 @@ class _SimpleNamesParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self._inside = False
+        self._name = ""
+        self._html = False
+        self._closed_html = False
+        self._tail = ""
         self.names: list[str] = []
+
+    def feed(self, data: str) -> None:
+        self._tail = (self._tail + data).rstrip()[-256:]
+        super().feed(data)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:  # noqa: ARG002
         if tag.lower() == "a":
+            if self._inside:
+                raise ValueError("nested package-name anchor")
             self._inside = True
+            self._name = ""
+        elif tag.lower() == "html":
+            self._html = True
 
     def handle_endtag(self, tag: str) -> None:
         if tag.lower() == "a":
+            if self._inside:
+                value = self._name.strip()
+                if not _PYPI_NAME_RE.fullmatch(value):
+                    raise ValueError("invalid package name in Simple index")
+                self.names.append(value)
             self._inside = False
+            self._name = ""
+        elif tag.lower() == "html":
+            self._closed_html = True
 
     def handle_data(self, data: str) -> None:
         if self._inside:
-            value = data.strip()
-            if value:
-                self.names.append(value)
+            self._name += data
+            if len(self._name) > 256:
+                raise ValueError("oversized package-name anchor")
+        elif "<" in data:
+            raise ValueError("incomplete Simple index markup")
+
+    def finish(self) -> None:
+        # close() flushes buffered tags even on Python versions that defer
+        # parsing tiny feeds. Check the expected final boundary independently:
+        # some HTMLParser versions silently discard unfinished trailing tags.
+        self.close()
+        expected_end = "</html>" if self._html else "</a>"
+        if (
+            self._inside or self.rawdata.strip()
+            or (self._html and not self._closed_html)
+            or not self._tail.rstrip().lower().endswith(expected_end)
+        ):
+            raise ValueError("incomplete Simple index document")
 
 
 def canonical_repository_url(value: str | None) -> str | None:
@@ -268,28 +310,86 @@ def _load_pypi_names(
     cache_dir: Path,
     refresh: bool,
     warnings: list[str],
-) -> list[str]:
+) -> tuple[list[str], str | None]:
     cache = cache_dir / "pypi-simple-names.json.gz"
     if cache.is_file() and not refresh and time.time() - cache.stat().st_mtime <= _CACHE_MAX_AGE:
         try:
-            with gzip.open(cache, "rt", encoding="utf-8") as handle:
-                values = json.load(handle)
-            if isinstance(values, list):
-                return [str(value) for value in values]
-        except (OSError, json.JSONDecodeError) as exc:
+            with gzip.open(cache, "rb") as handle:
+                content = handle.read(_PYPI_INDEX_BYTES + 1)
+            if len(content) > _PYPI_INDEX_BYTES:
+                raise ValueError("decompressed name cache exceeded byte cap")
+            values = json.loads(content)
+            if not isinstance(values, list) or not values or any(
+                not isinstance(value, str) or not _PYPI_NAME_RE.fullmatch(value)
+                for value in values
+            ):
+                raise ValueError("invalid package-name cache")
+            warnings.append(f"PyPI name cache hit: {len(values)} validated package names; no index request")
+            return values, None
+        except (OSError, EOFError, ValueError, RecursionError) as exc:
             warnings.append(f"PyPI name cache unreadable; refreshing: {exc}")
-    payload = client.request(
-        _PYPI_SIMPLE,
-        headers={"Accept": "application/vnd.pypi.simple.v1+html"},
-        max_bytes=50_000_000,
-    )
-    parser = _SimpleNamesParser()
+    names: list[str] | None = None
+    html_body: bytes | None = None
+    # The JSON representation is smaller and substantially cheaper to parse
+    # than a million HTML anchors. Keep the original byte limit, not a moving
+    # cap that grows with the registry. HTML streaming remains a bounded
+    # fallback, with explicit incomplete coverage when neither route finishes.
     try:
-        parser.feed(payload.body.decode("utf-8"))
-        parser.close()
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise DiscoverySourceError(f"PyPI Simple index could not be parsed: {exc}") from exc
-    if not parser.names:
+        payload = client.request(
+            _PYPI_SIMPLE,
+            headers={"Accept": "application/vnd.pypi.simple.v1+json"},
+            max_bytes=_PYPI_INDEX_BYTES,
+        )
+        if payload.body.lstrip().startswith(b"<"):
+            # Some injected or legacy transports ignore content negotiation.
+            html_body = payload.body
+        else:
+            if len(payload.body) > _PYPI_INDEX_BYTES:
+                raise DiscoverySourceError(f"source exceeded byte cap of {_PYPI_INDEX_BYTES}")
+            data = payload.json()
+            projects = data.get("projects") if isinstance(data, dict) else None
+            if not isinstance(projects, list) or not projects:
+                raise ValueError("Simple JSON index had no projects")
+            names = []
+            for project in projects:
+                name = project.get("name") if isinstance(project, dict) else None
+                if not isinstance(name, str) or not _PYPI_NAME_RE.fullmatch(name):
+                    raise ValueError("invalid package name in Simple JSON index")
+                names.append(name)
+            del projects, data, payload
+    except (DiscoverySourceError, ValueError, RecursionError) as exc:
+        names = None
+        warnings.append(f"PyPI Simple JSON unavailable; trying bounded HTML stream: {exc}")
+    if names is None:
+        parser = _SimpleNamesParser()
+        decoder = codecs.getincrementaldecoder("utf-8")()
+
+        def consume(chunk: bytes) -> None:
+            parser.feed(decoder.decode(chunk))
+            if len(parser.rawdata) > 65_536:
+                raise ValueError("oversized unfinished Simple index markup")
+
+        try:
+            if html_body is None:
+                payload = client.request(
+                    _PYPI_SIMPLE,
+                    headers={"Accept": "application/vnd.pypi.simple.v1+html"},
+                    max_bytes=_PYPI_INDEX_BYTES,
+                    on_chunk=consume,
+                )
+                html_body = payload.body
+            # Compatibility with injected transports returning a bounded body.
+            if html_body:
+                for offset in range(0, min(len(html_body), _PYPI_INDEX_BYTES), 65_536):
+                    consume(html_body[offset:min(offset + 65_536, _PYPI_INDEX_BYTES)])
+                if len(html_body) > _PYPI_INDEX_BYTES:
+                    raise DiscoverySourceError(f"source exceeded byte cap of {_PYPI_INDEX_BYTES}")
+            parser.feed(decoder.decode(b"", final=True))
+            parser.finish()
+        except (DiscoverySourceError, ValueError) as exc:
+            return parser.names, f"PyPI Simple index coverage incomplete: {exc}; partial index is not cached"
+        names = parser.names
+    if not names:
         raise DiscoverySourceError("PyPI Simple index contained no package names")
     temporary: str | None = None
     try:
@@ -297,7 +397,7 @@ def _load_pypi_names(
         descriptor, temporary = tempfile.mkstemp(prefix=".pypi-names.", suffix=".tmp", dir=cache_dir)
         os.close(descriptor)
         with gzip.open(temporary, "wt", encoding="utf-8") as handle:
-            json.dump(parser.names, handle, ensure_ascii=False, separators=(",", ":"))
+            json.dump(names, handle, ensure_ascii=False, separators=(",", ":"))
         os.replace(temporary, cache)
         temporary = None
     except OSError as exc:
@@ -307,7 +407,7 @@ def _load_pypi_names(
                 os.unlink(temporary)
             except OSError:
                 pass
-    return parser.names
+    return names, None
 
 
 def _pypi_repository(info: dict[str, Any]) -> str | None:
@@ -336,6 +436,18 @@ def _pypi_name_key(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def _pypi_direct_name(query: str) -> str | None:
+    # A syntactically valid name is not automatically an identity request:
+    # e.g. retry, http-client and web_scraper must still compare topic results.
+    if not _PYPI_NAME_RE.fullmatch(query):
+        return None
+    topical = _PYPI_GENERIC_TERMS | _NAME_STOPWORDS | {
+        term for _, groups, _ in _PYPI_PACKAGE_HINTS for group in groups for term in group
+    }
+    tokens = set(re.findall(r"[a-z0-9]+", query.lower()))
+    return _pypi_name_key(query) if tokens - topical else None
+
+
 def _pypi_search_terms(query: str) -> set[str]:
     terms = _name_tokens(query)
     # Registry/runtime and artifact boilerplate must not spend the hydration
@@ -345,7 +457,8 @@ def _pypi_search_terms(query: str) -> set[str]:
 
 
 def _pypi_shortlist(
-    query: str, names: list[str], budget: int, warnings: list[str]
+    query: str, names: list[str], budget: int, warnings: list[str],
+    *, incomplete: bool = False,
 ) -> tuple[list[str], dict[str, str]]:
     terms = _pypi_search_terms(query)
     canonical_names = {_pypi_name_key(name): name for name in names}
@@ -367,12 +480,18 @@ def _pypi_shortlist(
     for concept, required_groups, hints in _PYPI_PACKAGE_HINTS:
         if not all(terms & group for group in required_groups):
             continue
-        observed = [canonical_names[name] for name in hints if name in canonical_names]
+        observed = [
+            canonical_names.get(name, name) for name in hints
+            if name in canonical_names or incomplete
+        ]
         added = [name for name in observed if name not in hinted_names][:_PYPI_HINT_LIMIT - len(hinted_names)]
         if added:
             hinted_names.extend(added)
             hint_concepts.update(dict.fromkeys(added, concept))
-            warnings.append(f"PyPI curated discovery hints for {concept}: {', '.join(added)}; not endorsements")
+            warnings.append(
+                f"PyPI curated discovery hints for {concept}: {', '.join(added)}; not endorsements"
+                + ("; incomplete index fallback requires direct JSON identity verification" if incomplete else "")
+            )
         if len(hinted_names) >= _PYPI_HINT_LIMIT:
             break
     # Alternate both routes so numerous lexical matches cannot starve hints,
@@ -499,35 +618,74 @@ def search_pypi(
         "pypi",
         "ok",
         limit,
-        endpoints=[_PYPI_SIMPLE],
         queries=[search_query],
     )
     try:
-        names = _load_pypi_names(client, cache_dir, refresh, receipt.warnings)
         budget = min(_PYPI_DETAIL_LIMIT, max(limit * 3, 3))
-        ranked_names, hint_concepts = _pypi_shortlist(search_query, names, budget, receipt.warnings)
+        direct_name = _pypi_direct_name(query.strip())
+        direct_data = None
+        direct_attempted = False
+        if direct_name:
+            endpoint = f"https://pypi.org/pypi/{quote(direct_name, safe='')}/json"
+            receipt.endpoints.append(endpoint)
+            direct_attempted = True
+            try:
+                data, _ = client.get_json(endpoint, max_bytes=3_000_000)
+                info = data.get("info") if isinstance(data, dict) else None
+                observed = info.get("name") if isinstance(info, dict) else None
+                if not isinstance(observed, str) or _pypi_name_key(observed) != direct_name:
+                    _record_partial(receipt, f"{direct_name}: package detail identity was missing or mismatched")
+                else:
+                    direct_data = data
+            except DiscoveryHttpStatusError as exc:
+                if exc.status != 404:
+                    _record_partial(receipt, f"{direct_name}: {exc}")
+            except DiscoverySourceError as exc:
+                _record_partial(receipt, f"{direct_name}: {exc}")
+        incomplete = None
+        if direct_data is not None and direct_name is not None:
+            ranked_names, hint_concepts = [direct_name], {}
+            receipt.warnings.append(
+                "PyPI exact package identity verified by bounded direct JSON lookup; "
+                "Simple index and topical alternatives were not queried."
+            )
+        else:
+            receipt.endpoints.append(_PYPI_SIMPLE)
+            names, incomplete = _load_pypi_names(client, cache_dir, refresh, receipt.warnings)
+            if incomplete:
+                _record_partial(receipt, incomplete)
+            if direct_attempted:
+                names = [name for name in names if _pypi_name_key(name) != direct_name]
+            ranked_names, hint_concepts = _pypi_shortlist(
+                search_query, names, budget - int(direct_attempted), receipt.warnings,
+                incomplete=bool(incomplete),
+            )
         ignored_terms = _name_tokens(search_query) - _pypi_search_terms(search_query)
         if ignored_terms:
             receipt.warnings.append(
                 f"PyPI topic matching ignores generic query terms: {', '.join(sorted(ignored_terms))}; "
                 "exact package-name identity remains protected."
             )
-        receipt.warnings.append(
-            f"PyPI retrieval uses observed package-name matches plus at most {_PYPI_HINT_LIMIT} curated hints; "
-            f"hydrating {len(ranked_names)} name(s), capped at {budget} JSON requests. "
-            "Ranks use observed names, summaries, keywords and the first "
-            f"{_PYPI_DESCRIPTION_CHARS} description characters; this is not full-text index search or exhaustive coverage. "
-            "Limits of at least two preserve one metadata-relevant non-name hint when available, without displacing exact package names."
-        )
+        if direct_data is None:
+            receipt.warnings.append(
+                f"PyPI retrieval uses observed package-name matches plus at most {_PYPI_HINT_LIMIT} curated hints; "
+                f"hydrating {len(ranked_names)} name(s), capped at {budget} JSON requests including any direct probe. "
+                "Ranks use observed names, summaries, keywords and the first "
+                f"{_PYPI_DESCRIPTION_CHARS} description characters; this is not full-text index search or exhaustive coverage. "
+                "Limits of at least two preserve one metadata-relevant non-name hint when available, without displacing exact package names."
+            )
         ranked_candidates: list[tuple[tuple[int, int, int], Candidate]] = []
         for name in ranked_names:
             endpoint = f"https://pypi.org/pypi/{quote(name, safe='')}/json"
-            receipt.endpoints.append(endpoint)
-            try:
-                data, _ = client.get_json(endpoint, max_bytes=3_000_000)
-            except DiscoverySourceError as exc:
-                _record_partial(receipt, f"{name}: {exc}")
-                continue
+            if direct_data is not None:
+                data = direct_data
+            else:
+                receipt.endpoints.append(endpoint)
+                try:
+                    data, _ = client.get_json(endpoint, max_bytes=3_000_000)
+                except DiscoverySourceError as exc:
+                    _record_partial(receipt, f"{name}: {exc}")
+                    continue
             if not isinstance(data, dict) or not isinstance(data.get("info"), dict):
                 _record_partial(receipt, f"{name}: package detail had no info object")
                 continue
@@ -587,7 +745,8 @@ def search_pypi(
                 )
                 continue
             candidate.retrieval_evidence = {
-                "method": "bounded-name-index-and-curated-hints",
+                "method": "direct-package-json" if direct_data is not None else "bounded-name-index-and-curated-hints",
+                "index_coverage": "not-requested" if direct_data is not None else "incomplete" if incomplete else "complete",
                 "routes": routes,
                 "query": search_query,
                 "metadata_url": endpoint,

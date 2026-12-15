@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import datetime, timezone
 
 from brief2ship.discovery_decision import decide
+from brief2ship.discovery_inspection import inspect_tree
 from brief2ship.discovery_models import Candidate, InspectionResult, SourceReceipt, TestReceipt
 from brief2ship.discovery_scoring import rank_candidates, score_candidate
 
@@ -66,6 +69,25 @@ class RequirementTests(unittest.TestCase):
         self.assertEqual("pass", item.requirement_checks[0].status)
         self.assertEqual("provisional", item.recommendation_status)
         self.assertTrue(any("target-environment" in text for text in item.required_checks))
+
+    def test_python_declaration_must_be_scoped_to_the_inspected_local_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            item = Candidate("local", "scraper", root.as_uri(), local_path=str(root))
+            manifest = '[project]\nname="scraper"\nrequires-python=">=3.11"\n'
+            (root / "examples").mkdir()
+            (root / "examples/pyproject.toml").write_text(manifest)
+            for contents, status in (("", "unknown"), (manifest.replace(">=3.11", "bad"), "unknown"),
+                                     (manifest, "pass")):
+                (root / "pyproject.toml").write_text(contents)
+                item.inspection = inspect_tree(root, item.url)
+                score_candidate("web scraper using Python", item, now=NOW)
+                self.assertEqual(status, item.requirement_checks[0].status)
+            score_candidate("web scraper using Python 3.11", item, now=NOW)
+            self.assertEqual("unknown", item.requirement_checks[0].status)
+            item.source = "npm"
+            score_candidate("web scraper using Python", item, now=NOW)
+            self.assertEqual("unknown", item.requirement_checks[0].status)
 
     def test_runtime_mismatch_requires_explicit_evidence(self):
         item = candidate("web-scraper", "web scraper")
@@ -128,6 +150,10 @@ class RequirementTests(unittest.TestCase):
         item = candidate("web-scraper", "web scraper")
         score_candidate("dependency-free web scraper", item, now=NOW)
         self.assertEqual("unknown", item.requirement_checks[0].status)
+        item.dependency_count = 0
+        score_candidate("dependency-free web scraper", item, now=NOW)
+        self.assertEqual("unknown", item.requirement_checks[0].status)
+        self.assertIn("declared dependency count: 0", item.requirement_checks[0].evidence[0])
         item.dependency_count = 3
         score_candidate("dependency-free web scraper", item, now=NOW)
         self.assertEqual("fail", item.requirement_checks[0].status)

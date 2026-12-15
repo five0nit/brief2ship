@@ -310,6 +310,7 @@ Earlier evidence remains at `docs/releases/v0.6.2-discoverability-receipt.md` an
 - `templates/` — kickoff, report, scrape, and build receipt templates
 - `tests/` — unit, integration, security, and release-contract tests
 - `scripts/verify-release-assets.py` — exact wheel/sdist/checksum gate used before PyPI publication
+- `python scripts/smoke-live-discovery.py --output NEW_DIRECTORY` — run the pre-release PyPI check (exact, cold topic, warm topic and checkpoint resume). Uses a temporary cache, requires network, never runs candidate code. Add `--installed` to test the wheel in the current interpreter. Manual CI runs this on Linux/Python 3.13; the publish workflow repeats it on the verified release wheel. Normal unit tests remain offline.
 - `ROADMAP.md` — bounded public roadmap
 
 ## Community

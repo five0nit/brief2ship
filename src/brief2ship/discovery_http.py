@@ -7,7 +7,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import IncompleteRead
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -16,6 +18,14 @@ from .errors import Brief2ShipError
 
 class DiscoverySourceError(Brief2ShipError):
     """A discovery source failed without invalidating other sources."""
+
+
+class DiscoveryHttpStatusError(DiscoverySourceError):
+    """An HTTP status failure, distinguishable without parsing error text."""
+
+    def __init__(self, status: int, url: str) -> None:
+        super().__init__(f"HTTP {status} from {url}")
+        self.status = status
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -86,7 +96,13 @@ class DiscoveryHttpClient:
         headers: dict[str, str] | None = None,
         max_bytes: int = 5_000_000,
         allowed_statuses: tuple[int, ...] = (200,),
+        on_chunk: Callable[[bytes], None] | None = None,
     ) -> HttpPayload:
+        """Read a capped response; an optional consumer avoids buffering its body.
+
+        Streaming consumers may retain an observed prefix on failure, but must
+        not treat it as complete. Byte caps and deadlines still raise errors.
+        """
         data = None
         merged = self._headers(url, headers)
         if json_body is not None:
@@ -112,11 +128,13 @@ class DiscoveryHttpClient:
                 raise DiscoverySourceError(f"source returned no HTTP status for {url}")
             status = int(raw_status)
             if status not in allowed_statuses:
-                raise DiscoverySourceError(f"HTTP {status} from {url}")
+                raise DiscoveryHttpStatusError(status, url)
             raw_length = response.headers.get("Content-Length")
+            declared_length = None
             if raw_length:
                 try:
-                    if int(raw_length) > max_bytes:
+                    declared_length = int(raw_length)
+                    if declared_length > max_bytes and on_chunk is None:
                         raise DiscoverySourceError(
                             f"source declared {raw_length} bytes; cap is {max_bytes}"
                         )
@@ -130,16 +148,28 @@ class DiscoveryHttpClient:
                     raise DiscoverySourceError(f"request exceeded total timeout for {url}")
                 try:
                     chunk = reader(min(65_536, max_bytes + 1 - total))
-                except (TimeoutError, OSError) as exc:
+                except (TimeoutError, OSError, IncompleteRead) as exc:
                     raise DiscoverySourceError(f"response read failed for {url}: {exc}") from exc
                 if time.monotonic() >= deadline:
                     raise DiscoverySourceError(f"request exceeded total timeout for {url}")
                 if not chunk:
                     break
-                chunks.append(chunk)
+                if on_chunk is None:
+                    chunks.append(chunk)
+                else:
+                    # Never pass the cap-detection byte to the consumer.
+                    bounded = chunk[:max(0, max_bytes - total)]
+                    if bounded:
+                        on_chunk(bounded)
                 total += len(chunk)
             if total > max_bytes:
                 raise DiscoverySourceError(f"source exceeded byte cap of {max_bytes}")
+            if declared_length is not None and total != declared_length:
+                raise DiscoverySourceError(
+                    f"incomplete response for {url}: expected {declared_length} bytes, received {total}"
+                )
+            if time.monotonic() >= deadline:
+                raise DiscoverySourceError(f"request exceeded total timeout for {url}")
             return HttpPayload(
                 status=status,
                 final_url=getattr(response, "url", None) or url,

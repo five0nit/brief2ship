@@ -41,6 +41,13 @@ class SummaryTests(unittest.TestCase):
         self.assertIsNone(payload["selected_candidate"])
         self.assertEqual("example/lead", payload["top_candidate"])
 
+    def test_index_limit_is_not_reported_as_a_transient_outage(self):
+        result = self.result()
+        result.sources = [SourceReceipt("pypi", "failed", 2, error="source declared 50019522 bytes; cap is 50000000")]
+        action = json.loads(render_discovery_summary(result, Path("receipt")))["next_action"]
+        self.assertIn("exact package name", action)
+        self.assertNotIn("--resume", action)
+
     def test_summary_cli_writes_receipts_then_exits_five_for_inconclusive(self):
         with tempfile.TemporaryDirectory() as root, patch("brief2ship.cli.discover_candidates", return_value=self.result()):
             stream = io.StringIO()

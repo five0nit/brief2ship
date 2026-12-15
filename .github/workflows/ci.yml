@@ -55,6 +55,9 @@ jobs:
           brief2ship discover --help
           python -c "from brief2ship import DiscoveryConfig, discover; assert DiscoveryConfig and discover"
           python scripts/smoke-installed.py
+      - name: Live provider regression before release
+        if: github.event_name == 'workflow_dispatch' && matrix.os == 'ubuntu-latest' && matrix.python == '3.13'
+        run: python scripts/smoke-live-discovery.py --installed --output "$RUNNER_TEMP/brief2ship-live"
 
   optional-extractor:
     name: Optional Trafilatura adapter

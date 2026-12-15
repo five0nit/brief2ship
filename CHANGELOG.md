@@ -2,6 +2,9 @@
 
 ## 0.8.0 - Unreleased
 
+- Restore exact and topic PyPI retrieval, with live cold, warm and resume checks before publishing a verified wheel.
+- Distinguish local checkouts and inspected snapshots from their Git origin and base commit, preserving case-sensitive paths.
+- Show pending MIT notice review separately from rejection, without granting automatic reuse.
 - Preserve domain intent and record structured requirement evidence; low keyword overlap no longer authorizes a clean build.
 - Expand bounded PyPI retrieval using index-confirmed concept hints and observed metadata relevance.
 - Validate malformed manifests, isolate candidate inspection failures and preserve bounded source-order README evidence.

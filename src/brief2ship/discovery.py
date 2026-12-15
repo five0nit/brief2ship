@@ -144,8 +144,17 @@ def deduplicate_candidates(candidates: list[Candidate]) -> list[Candidate]:
     merged: dict[str, Candidate] = {}
     order: list[str] = []
     for candidate in candidates:
-        if candidate.source == "local" and not candidate.repository_url:
-            key = f"local:{(candidate.local_path or candidate.url).lower()}"
+        if candidate.source == "local":
+            # A shared origin does not identify a checkout. Collapse only real
+            # filesystem aliases; keep case when identity cannot be verified.
+            key = f"local:path:{candidate.local_path or candidate.url}"
+            if candidate.local_path:
+                try:
+                    info = Path(candidate.local_path).stat()
+                    if info.st_ino:
+                        key = f"local:directory:{info.st_dev}:{info.st_ino}"
+                except OSError:
+                    pass
         elif candidate.source in {"pypi", "npm", "crates", "huggingface"}:
             key = f"package:{candidate.source}:{candidate.name.lower()}@{candidate.version or 'observed'}"
         elif candidate.repository_url:
@@ -161,7 +170,7 @@ def deduplicate_candidates(candidates: list[Candidate]) -> list[Candidate]:
     repository_evidence_by_repo = {
         candidate.repository_url.lower().rstrip("/"): candidate
         for candidate in values
-        if candidate.source in {"github", "local"} and candidate.repository_url
+        if candidate.source == "github" and candidate.repository_url
     }
     package_repositories = {
         candidate.repository_url.lower().rstrip("/")
@@ -172,9 +181,9 @@ def deduplicate_candidates(candidates: list[Candidate]) -> list[Candidate]:
     output: list[Candidate] = []
     for candidate in values:
         repository_key = candidate.repository_url.lower().rstrip("/") if candidate.repository_url else None
-        if candidate.source in {"github", "local"} and repository_key in package_repositories:
+        if candidate.source == "github" and repository_key in package_repositories:
             continue
-        if candidate.source not in {"github", "local"} and repository_key in repository_evidence_by_repo:
+        if candidate.source in {"pypi", "npm", "crates"} and repository_key in repository_evidence_by_repo:
             candidate = _merge_candidate(
                 candidate,
                 deepcopy(repository_evidence_by_repo[repository_key]),
@@ -269,7 +278,7 @@ def discover(
     limitations = [
         "scores compare observed public metadata; missing evidence remains explicit",
         "registry popularity is supporting evidence, not proof of implementation quality",
-        "JavaScript client challenges are not bypassed; PyPI uses its official Simple index",
+        "JavaScript client challenges are not bypassed; PyPI uses official project JSON and bounded index lookup",
         "repository tests never execute unless both test_top and allow_untrusted_tests are set",
         "local workspace discovery is read-only and bounded; receipts may contain local paths",
     ]

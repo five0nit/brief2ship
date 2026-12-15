@@ -47,6 +47,10 @@ class InspectionResult:
     test_command: list[str] = field(default_factory=list)
     test_receipt: TestReceipt | None = None
     warnings: list[str] = field(default_factory=list)
+    # HEAD is base-commit evidence, not the identity of inspected working bytes.
+    snapshot_sha256: str | None = None
+    worktree_dirty: bool | None = None
+    root_requires_python: str | None = None
 
 
 @dataclass

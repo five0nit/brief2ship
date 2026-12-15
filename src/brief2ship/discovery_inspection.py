@@ -11,9 +11,12 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections import deque
+from collections.abc import Callable
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -45,6 +48,384 @@ _MAX_INSPECTION_DIRECTORIES = 20_000
 _MAX_INSPECTION_DEPTH = 32
 _MAX_INSPECTION_SECONDS = 30.0
 _MAX_FEATURE_TERMS = 4_096
+_MAX_SNAPSHOT_BYTES = 250_000 * 1_024
+_MAX_GIT_OUTPUT_BYTES = 4_000_000
+_LICENSE_NAMES = {"LICENSE", "LICENSE.md", "LICENSE.txt", "COPYING", "COPYING.md"}
+_SCANDIR_SUPPORTS_FD = os.scandir in os.supports_fd
+
+
+class _DirectoryHandle:
+    """Descriptor for scandir, with its display path for path-aware wrappers."""
+
+    def __init__(self, descriptor: int, path: Path) -> None:
+        self.descriptor = descriptor
+        self.path = path
+
+    def __index__(self) -> int:
+        return self.descriptor
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+
+@contextmanager
+def _scandir_nofollow(path: Path):
+    if not _SCANDIR_SUPPORTS_FD:
+        _checked_lstat(path)
+        with os.scandir(path) as entries:
+            yield entries
+        return
+    descriptor = _open_nofollow(path, directory=True)
+    try:
+        with os.scandir(_DirectoryHandle(descriptor, path)) as entries:
+            yield entries
+    finally:
+        os.close(descriptor)
+
+
+def _checked_lstat(path: Path) -> os.stat_result:
+    """Portable observed no-link check, including Windows junction/reparse points."""
+    path = Path(os.path.abspath(path))
+    for component in (*reversed(path.parents), path):
+        observed = os.lstat(component)
+        if stat.S_ISLNK(observed.st_mode) or getattr(observed, "st_file_attributes", 0) & getattr(
+            stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400,
+        ):
+            raise OSError("symlink or reparse point in inspection path")
+    return observed
+
+
+def _open_nofollow(path: Path, *, directory: bool = False) -> int:
+    """POSIX descriptor no-follow; portable observed reparse/signature fallback."""
+    path = Path(os.path.abspath(path))
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = flags | getattr(os, "O_DIRECTORY", 0)
+    if os.open not in os.supports_dir_fd or not hasattr(os, "O_NOFOLLOW"):
+        before = _checked_lstat(path)
+        descriptor = os.open(path, directory_flags if directory else flags)
+        if _stat_signature(before) != _stat_signature(os.fstat(descriptor)):
+            os.close(descriptor)
+            raise OSError("inspection path changed during open")
+        return descriptor
+    descriptor = os.open(path.anchor, directory_flags)
+    try:
+        for index, component in enumerate(path.parts[1:]):
+            final = index == len(path.parts) - 2
+            child = os.open(
+                component, directory_flags if directory or not final else flags,
+                dir_fd=descriptor,
+            )
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _stat_signature(value: os.stat_result) -> tuple[int, ...]:
+    # On Windows ctime is creation time, not change time (and network filesystem
+    # lstat/fstat can report it differently). It cannot detect intervening edits.
+    change_time = value.st_ctime_ns if os.name != "nt" else 0
+    # Windows lstat infers execute bits from extensions; fstat does not.
+    mode = value.st_mode if os.name != "nt" else value.st_mode & ~0o111
+    return (value.st_dev, value.st_ino, mode, value.st_size, value.st_mtime_ns, change_time)
+
+
+class _InspectionSnapshot:
+    """Bind bounded static inputs, not HEAD, index state, or an entire repository.
+
+    All included regular-file paths and raw bytes are committed to the digest;
+    skipped directories, symlinks and special files are outside this scope.
+    Parsers consume the SAME bytes that were hashed, never a subsequent read.
+    Metadata rechecks reject observed concurrent edits; this is not an atomic
+    filesystem snapshot or a promise that the checkout remains unchanged.
+    POSIX uses descriptor-relative no-follow opens. Windows uses observed
+    file/directory signatures and ancestor reparse checks, not a race-free
+    kernel-enforced no-follow guarantee. Both hash the bytes actually read.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.deadline = time.perf_counter() + _MAX_INSPECTION_SECONDS
+        self.bytes_read = 0
+        self.valid = True
+        self.signatures: dict[Path, tuple[int, ...]] = {}
+        self.records: dict[str, tuple[str, int, str]] = {}
+        self.git_blobs: dict[str, tuple[str, str, str]] = {}
+
+    def directory(self, path: Path) -> None:
+        if not _SCANDIR_SUPPORTS_FD:
+            self.signatures[path] = _stat_signature(_checked_lstat(path))
+            return
+        descriptor = _open_nofollow(path, directory=True)
+        try:
+            self.signatures[path] = _stat_signature(os.fstat(descriptor))
+        finally:
+            os.close(descriptor)
+
+    def read(self, path: Path) -> str:
+        descriptor: int | None = None
+        try:
+            if time.perf_counter() >= self.deadline:
+                raise OSError("snapshot deadline")
+            descriptor = _open_nofollow(path)
+            before = os.fstat(descriptor)
+            if (not stat.S_ISREG(before.st_mode)
+                    or self.bytes_read + before.st_size > _MAX_SNAPSHOT_BYTES):
+                raise OSError("snapshot file/byte limit or non-regular input")
+            content_hash = hashlib.sha256()
+            header = f"blob {before.st_size}\0".encode("ascii")
+            blob_sha1 = hashlib.sha1(header, usedforsecurity=False)
+            blob_sha256 = hashlib.sha256(header)
+            size = 0
+            text_chunks = []
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = None
+                while True:
+                    if time.perf_counter() >= self.deadline:
+                        raise OSError("snapshot deadline")
+                    data = handle.read(min(65_536, _MAX_SNAPSHOT_BYTES - self.bytes_read + 1))
+                    if not data:
+                        break
+                    size += len(data)
+                    self.bytes_read += len(data)
+                    if self.bytes_read > _MAX_SNAPSHOT_BYTES or size > before.st_size:
+                        raise OSError("snapshot byte limit or growing input")
+                    content_hash.update(data)
+                    blob_sha1.update(data)
+                    blob_sha256.update(data)
+                    if before.st_size <= _MAX_READ_BYTES:
+                        text_chunks.append(data)
+                after = os.fstat(handle.fileno())
+            if size != before.st_size or _stat_signature(before) != _stat_signature(after):
+                raise OSError("snapshot input changed while reading")
+            self.signatures[path] = _stat_signature(after)
+            relative = path.relative_to(self.root).as_posix()
+            mode = "100755" if before.st_mode & 0o111 else "100644"
+            self.records[relative] = (mode, size, content_hash.hexdigest())
+            self.git_blobs[relative] = (
+                mode, blob_sha1.hexdigest(), blob_sha256.hexdigest(),
+            )
+            return b"".join(text_chunks).decode("utf-8", errors="replace")
+        except OSError:
+            self.valid = False
+            return ""
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+    def finish(self, *, complete: bool) -> str | None:
+        if not self.valid or not complete:
+            return None
+        for path, signature in self.signatures.items():
+            if time.perf_counter() >= self.deadline:
+                return None
+            try:
+                if stat.S_ISDIR(signature[2]) and not _SCANDIR_SUPPORTS_FD:
+                    if _stat_signature(_checked_lstat(path)) != signature:
+                        return None
+                    continue
+                descriptor = _open_nofollow(path, directory=stat.S_ISDIR(signature[2]))
+                try:
+                    if _stat_signature(os.fstat(descriptor)) != signature:
+                        return None
+                finally:
+                    os.close(descriptor)
+            except OSError:
+                return None
+        payload = ["brief2ship-inspection-inputs-v1", sorted(self.records.items())]
+        return hashlib.sha256(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _git_read(root: Path, arguments: list[str]) -> bytes | None:
+    """Bound stdout AND elapsed time; only call with read-only metadata commands.
+
+    In particular, never run status/diff/hash-object with filters: even a status
+    probe can invoke an arbitrary repository-configured clean filter.
+    """
+    environment = _clone_environment(os.devnull)
+    environment.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_NO_REPLACE_OBJECTS": "1",
+                        "GIT_NO_LAZY_FETCH": "1", "GIT_CONFIG_SYSTEM": os.devnull,
+                        "GIT_CONFIG_GLOBAL": os.devnull})
+    # Windows process lookup searches cwd before PATH for an unqualified name.
+    # Resolve an absolute host Git path, excluding the inspected tree and all
+    # relative/empty PATH entries, before setting the subprocess cwd.
+    executable = None
+    try:
+        resolved_root = root.resolve()
+    except OSError:
+        return None
+    for entry in environment["PATH"].split(os.pathsep):
+        directory = Path(entry)
+        if not entry or not directory.is_absolute():
+            continue
+        try:
+            if directory.resolve().is_relative_to(resolved_root):
+                continue
+        except OSError:
+            continue
+        executable = shutil.which(str(directory / ("git.exe" if os.name == "nt" else "git")))
+        if executable:
+            try:
+                resolved_executable = Path(executable).resolve(strict=True)
+                if resolved_executable.is_relative_to(resolved_root):
+                    executable = None
+                    continue
+                executable = str(resolved_executable)
+            except OSError:
+                executable = None
+                continue
+            break
+    if executable is None:
+        return None
+    command = [
+        executable, "--no-pager", "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
+        "-c", "core.untrackedCache=false", "-c", f"core.excludesFile={os.devnull}",
+        "-c", "protocol.allow=never",
+        "--git-dir", str(root / ".git"), "--work-tree", str(root), *arguments,
+    ]
+    try:
+        process = subprocess.Popen(command, cwd=root, env=environment, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    output: list[bytes] = []
+
+    def read_output() -> None:
+        try:
+            assert process.stdout is not None
+            output.append(process.stdout.read(_MAX_GIT_OUTPUT_BYTES + 1))
+        except OSError:
+            pass
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    reader.join(3)
+    if reader.is_alive() or not output or len(output[0]) > _MAX_GIT_OUTPUT_BYTES:
+        process.kill()
+    try:
+        process.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    reader.join(1)
+    if process.stdout is not None:
+        process.stdout.close()
+    if reader.is_alive() or process.returncode != 0 or not output or len(output[0]) > _MAX_GIT_OUTPUT_BYTES:
+        return None
+    return output[0]
+
+
+def _git_metadata_safe(root: Path) -> bool:
+    """Do not hand Git symlinked metadata, external includes or object stores."""
+    git_root = root / ".git"
+    queue = deque([(git_root, 0)])
+    count = 0
+    deadline = time.perf_counter() + 3
+    try:
+        while queue:
+            directory, depth = queue.popleft()
+            with _scandir_nofollow(directory) as entries:
+                for index, entry in enumerate(entries):
+                    count += 1
+                    if (count > _MAX_FILES or index >= _MAX_ENTRIES_PER_DIRECTORY
+                            or time.perf_counter() >= deadline):
+                        return False
+                    path = directory / entry.name
+                    if entry.is_symlink() or (os.name == "nt" and getattr(
+                        entry.stat(follow_symlinks=False), "st_file_attributes", 0,
+                    ) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                        return False
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth >= _MAX_INSPECTION_DEPTH:
+                            return False
+                        queue.append((path, depth + 1))
+                    elif not entry.is_file(follow_symlinks=False):
+                        return False
+                    elif path.relative_to(git_root).as_posix() in {
+                        "commondir", "objects/info/alternates", "objects/info/http-alternates",
+                    }:
+                        return False
+                    elif directory == git_root and entry.name in {"config", "config.worktree"}:
+                        text = _safe_text(path)
+                        if (not text and entry.stat(follow_symlinks=False).st_size) or re.search(
+                            r"(?im)^\s*\[\s*include(?:if)?(?:\s|\])", text,
+                        ):
+                            return False
+    except OSError:
+        return False
+    return True
+
+
+def _git_evidence(root: Path, snapshot: _InspectionSnapshot) -> tuple[str | None, bool | None]:
+    """HEAD is base evidence. Dirty compares raw bytes, without executing filters.
+
+    A clean verdict requires complete HEAD/index/worktree coverage. Unsupported
+    gitfiles (linked worktrees), symlinked metadata, submodules, omitted tracked
+    files and failures yield unknown, never a clean fallback.
+    """
+    try:
+        if not stat.S_ISDIR(os.lstat(root / ".git").st_mode):
+            return None, None
+        _checked_lstat(root / ".git")
+    except OSError:
+        return None, None
+    if not _git_metadata_safe(root):
+        return None, None
+    head = _git_read(root, ["rev-parse", "--verify", "HEAD"])
+    if head is None or not re.fullmatch(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})\n?", head):
+        return None, None
+    commit = head.decode("ascii").strip()
+    tree = _git_read(root, ["ls-tree", "-r", "-z", "--full-tree", commit])
+    index = _git_read(root, ["ls-files", "--stage", "-z"])
+    untracked = _git_read(root, ["ls-files", "--others", "--exclude-standard", "-z"])
+    if tree is None or index is None or untracked is None:
+        return commit, None
+    # Concurrent staging or HEAD movement must not produce a clean verdict.
+    if head != _git_read(root, ["rev-parse", "--verify", "HEAD"]) or index != _git_read(
+        root, ["ls-files", "--stage", "-z"],
+    ):
+        return None, None
+    try:
+        tree_entries = {}
+        index_entries = {}
+        for record in tree.split(b"\0"):
+            if not record:
+                continue
+            metadata, raw_path = record.split(b"\t", 1)
+            mode, kind, oid = metadata.decode("ascii").split()
+            if kind != "blob" or mode not in {"100644", "100755"}:
+                return commit, None
+            tree_entries[os.fsdecode(raw_path)] = (mode, oid)
+        for record in index.split(b"\0"):
+            if not record:
+                continue
+            metadata, raw_path = record.split(b"\t", 1)
+            mode, oid, stage = metadata.decode("ascii").split()
+            if stage != "0":
+                return commit, True
+            index_entries[os.fsdecode(raw_path)] = (mode, oid)
+    except (ValueError, UnicodeError):
+        return commit, None
+    if index_entries != tree_entries or untracked:
+        return commit, True
+    unknown = False
+    for path, expected in index_entries.items():
+        observed = snapshot.git_blobs.get(path)
+        if observed is None:
+            if any(part in _SKIP_DIRS for part in Path(path).parts[:-1]):
+                unknown = True
+            else:
+                # With complete traversal, an absent formerly regular file (or
+                # its replacement by a symlink/special file) is a raw change.
+                return commit, True
+        elif observed[1 if len(commit) == 40 else 2] != expected[1] or (
+            os.name != "nt" and observed[0] != expected[0]
+        ):
+            return commit, True
+    return commit, None if unknown else False
 
 
 def _gnu_timeout_binary() -> str | None:
@@ -107,22 +488,18 @@ def _slug(value: str) -> str:
 def _safe_text(path: Path) -> str:
     descriptor: int | None = None
     try:
-        before = os.lstat(path)
-        if stat.S_ISLNK(before.st_mode):
-            return ""
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        descriptor = os.open(path, flags)
+        descriptor = _open_nofollow(path)
         observed = os.fstat(descriptor)
         if (
             not stat.S_ISREG(observed.st_mode)
             or observed.st_size > _MAX_READ_BYTES
-            or (before.st_dev, before.st_ino) != (observed.st_dev, observed.st_ino)
         ):
             return ""
         with os.fdopen(descriptor, "rb", closefd=True) as handle:
             descriptor = None
             data = handle.read(_MAX_READ_BYTES + 1)
-        if len(data) > _MAX_READ_BYTES:
+            after = os.fstat(handle.fileno())
+        if len(data) > _MAX_READ_BYTES or _stat_signature(observed) != _stat_signature(after):
             return ""
         return data.decode("utf-8", errors="replace")
     except OSError:
@@ -145,7 +522,7 @@ def _bounded_tree_size(root: Path) -> int:
         directories += 1
         entries = 0
         try:
-            with os.scandir(directory) as scanner:
+            with _scandir_nofollow(directory) as scanner:
                 for entry in scanner:
                     entries += 1
                     if entries > _MAX_ENTRIES_PER_DIRECTORY:
@@ -156,7 +533,7 @@ def _bounded_tree_size(root: Path) -> int:
                         if entry.is_dir(follow_symlinks=False):
                             if depth >= _MAX_INSPECTION_DEPTH:
                                 return _MAX_REPOSITORY_KB * 1_024 + 1
-                            queue.append((Path(entry.path), depth + 1))
+                            queue.append((directory / entry.name, depth + 1))
                             continue
                         if not entry.is_file(follow_symlinks=False):
                             continue
@@ -173,8 +550,8 @@ def _bounded_tree_size(root: Path) -> int:
     return total
 
 
-def _detect_license(root: Path) -> str | None:
-    return read_license_evidence(root, _safe_text)
+def _detect_license(root: Path, reader: Callable[[Path], str] = _safe_text) -> str | None:
+    return read_license_evidence(root, reader)
 
 
 def _valid_poetry_dependency(value: object) -> bool:
@@ -253,8 +630,10 @@ def _go_dependency_count(text: str) -> int | None:
     return count if has_module and not in_require else None
 
 
-def _dependencies_from_manifest(path: Path) -> int | None:
-    text = _safe_text(path)
+def _dependencies_from_manifest(
+    path: Path, reader: Callable[[Path], str] = _safe_text, *, root_result: InspectionResult | None = None,
+) -> int | None:
+    text = reader(path)
     if not text:
         return None
     name = path.name.lower()
@@ -295,6 +674,15 @@ def _dependencies_from_manifest(path: Path) -> int | None:
                     or any(not _valid_poetry_dependency(value) for value in poetry_dependencies.values())
                 ):
                     return None
+                # Only the inspected root can declare the artifact's runtime.
+                # Recognize simple numeric bounds, not arbitrary version syntax.
+                requires = project.get("requires-python")
+                if (root_result is not None and isinstance(project.get("name"), str)
+                        and project["name"].strip() and "requires-python" not in dynamic
+                        and isinstance(requires, str) and re.fullmatch(
+                            r"(?:>=|<=|==|>|<)\s*[0-9]+(?:\.[0-9]+){0,2}", requires.strip(),
+                        )):
+                    root_result.root_requires_python = requires.strip()
                 return len(dependencies) + sum(
                     1 for key in poetry_dependencies if key.lower() != "python"
                 )
@@ -313,11 +701,14 @@ def _dependencies_from_manifest(path: Path) -> int | None:
     return None
 
 
-def _detect_test_command(root: Path, manifests: list[str], test_files: list[str]) -> list[str]:
+def _detect_test_command(
+    root: Path, manifests: list[str], test_files: list[str],
+    reader: Callable[[Path], str] = _safe_text,
+) -> list[str]:
     names = {Path(value).name.lower() for value in manifests}
     if "package.json" in names and Path("/usr/bin/npm").is_file():
         try:
-            package = json.loads(_safe_text(root / "package.json"))
+            package = json.loads(reader(root / "package.json"))
         except (json.JSONDecodeError, RecursionError):
             package = {}
         scripts = package.get("scripts", {}) if isinstance(package, dict) else {}
@@ -335,7 +726,11 @@ def _detect_test_command(root: Path, manifests: list[str], test_files: list[str]
 
 
 def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
+    root = Path(os.path.abspath(root))
     result = InspectionResult(repository_url=repository_url, clone_path=str(root), status="inspected")
+    snapshot = _InspectionSnapshot(root)
+    retained_text: dict[Path, str] = {}
+    traversal_complete = True
     dependency_counts: list[int] = []
     dependency_evidence_incomplete = False
     file_count = 0
@@ -348,10 +743,11 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
     warned: set[str] = set()
 
     def partial(key: str, message: str, *, traversal_incomplete: bool = True) -> None:
-        nonlocal dependency_evidence_incomplete
+        nonlocal dependency_evidence_incomplete, traversal_complete
         result.status = "partial"
         if traversal_incomplete:
             dependency_evidence_incomplete = True
+            traversal_complete = False
         if key not in warned:
             warned.add(key)
             result.warnings.append(message)
@@ -370,7 +766,8 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
         directories += 1
         entries: list[os.DirEntry[str]] = []
         try:
-            with os.scandir(directory) as scanner:
+            snapshot.directory(directory)
+            with _scandir_nofollow(directory) as scanner:
                 for entry in scanner:
                     if len(entries) >= _MAX_ENTRIES_PER_DIRECTORY:
                         partial(
@@ -382,7 +779,7 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
         except OSError as exc:
             partial("read-error", f"inspection skipped unreadable directory: {exc}")
             continue
-        entries.sort(key=lambda entry: entry.name.lower())
+        entries.sort(key=lambda entry: (entry.name.lower(), entry.name))
         for entry in entries:
             try:
                 if entry.is_symlink():
@@ -396,7 +793,7 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
                             f"inspection depth cap {_MAX_INSPECTION_DEPTH} reached",
                         )
                     else:
-                        queue.append((Path(entry.path), depth + 1))
+                        queue.append((directory / entry.name, depth + 1))
                     continue
                 if not entry.is_file(follow_symlinks=False):
                     continue
@@ -409,16 +806,21 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
                 partial("files", f"inspection stopped at {_MAX_FILES} files")
                 stop = True
                 break
-            path = Path(entry.path)
+            path = directory / entry.name
             relative = path.relative_to(root).as_posix()
             lower = relative.lower()
             filename = entry.name
+            text = snapshot.read(path)
+            if path.parent == root and filename in _LICENSE_NAMES | {"package.json"}:
+                retained_text[path] = text
             if path.suffix.lower() in _SOURCE_SUFFIXES:
                 result.source_file_count += 1
                 language_suffixes.add(path.suffix.lower())
             if filename.lower() in _MANIFEST_NAMES or lower.startswith("requirements") and lower.endswith(".txt"):
                 result.manifest_files.append(relative)
-                count = _dependencies_from_manifest(path)
+                count = _dependencies_from_manifest(
+                    path, lambda _: text, root_result=result if relative == "pyproject.toml" else None,
+                )
                 if count is not None:
                     dependency_counts.append(count)
                 else:
@@ -433,7 +835,7 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
                 if len(result.docs_files) < 200:
                     result.docs_files.append(relative)
                 if filename.lower().startswith("readme"):
-                    for match in re.finditer(r"[a-z0-9][a-z0-9_.-]{1,40}", _safe_text(path).lower()):
+                    for match in re.finditer(r"[a-z0-9][a-z0-9_.-]{1,40}", text.lower()):
                         term = match.group()
                         if term in feature_terms:
                             continue
@@ -450,24 +852,20 @@ def inspect_tree(root: Path, repository_url: str) -> InspectionResult:
     result.dependency_count = (
         sum(dependency_counts) if dependency_counts and not dependency_evidence_incomplete else None
     )
-    result.license = _detect_license(root)
+    result.license = _detect_license(root, lambda path: retained_text.get(path, ""))
     suffix_map = {".py": "Python", ".js": "JavaScript", ".jsx": "JavaScript", ".ts": "TypeScript", ".tsx": "TypeScript", ".rs": "Rust", ".go": "Go", ".java": "Java", ".kt": "Kotlin"}
     result.languages = sorted({suffix_map[value] for value in language_suffixes if value in suffix_map})
     result.feature_terms = list(feature_terms)
-    result.test_command = _detect_test_command(root, result.manifest_files, result.test_files)
-    try:
-        process = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=root,
-            text=True,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if process.returncode == 0:
-            result.commit = process.stdout.strip()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
+    result.test_command = _detect_test_command(
+        root, result.manifest_files, result.test_files, lambda path: retained_text.get(path, ""),
+    )
+    result.commit, result.worktree_dirty = _git_evidence(root, snapshot)
+    result.snapshot_sha256 = snapshot.finish(complete=traversal_complete)
+    if result.snapshot_sha256 is None:
+        result.worktree_dirty = None
+        partial("snapshot", "inspection snapshot is unknown/unpinned: incomplete, changed, unreadable, "
+                "or input byte/time limits exceeded",
+                traversal_incomplete=False)
     return result
 
 
@@ -783,6 +1181,10 @@ class RepositoryInspector:
             )
         supplied = Path(candidate.local_path).expanduser()
         try:
+            _checked_lstat(supplied)
+            if _SCANDIR_SUPPORTS_FD:
+                descriptor = _open_nofollow(supplied, directory=True)
+                os.close(descriptor)
             resolved = supplied.resolve(strict=True)
         except OSError as exc:
             return InspectionResult(
