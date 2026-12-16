@@ -1,5 +1,7 @@
 # Brief2Ship roadmap
 
+**0.9.0 local preview:** [Project workflow](docs/workflow.md) combines short intake, persistent scope, parallel discovery and opt-in cache with solution matching, review gates and ZIP handoff. Benchmark intake and cold/warm discovery separately. Next validation: real project outcomes, wrong recommendations and time to accepted delivery; synthetic speed alone is not a release criterion.
+
 Brief2Ship stays deliberately lean. Roadmap items must improve repo-first decisions, portable installation, evidence quality, or verified delivery without turning the project into a general-purpose agent framework.
 
 ## Distribution and adoption (carried forward from v0.6.x distribution and adoption)

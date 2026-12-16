@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.0 - Unreleased
+
+- Start from a rough idea, resume a local brief, answer material questions, and choose scope and acceptance checks by project type.
+- Compare owned tools, native utilities, local OpenAPI descriptions and discovery receipts before building.
+- Search providers concurrently with a serial option and opt-in public search cache. Add a wall-clock workflow benchmark.
+- Bind local handoff to artifact and evidence hashes, including PNGs and review notes for visual checks. Limit refinement before reassessment.
+
 ## 0.8.0 - Unreleased
 
 - Restore exact and topic PyPI retrieval, with live cold, warm and resume checks before publishing a verified wheel.

@@ -3,7 +3,7 @@ name: brief2ship
 description: "Find and compare existing repositories, packages and local components before choosing an implementation base. Preserve requirements, uncertainty and evidence through the reuse decision. Use report and scraping guidance only when needed for the requested deliverable."
 license: MIT
 metadata:
-  version: 0.8.0
+  version: 0.9.0
   author: Hermes Agent
   platforms: [linux, macos, windows]
   hermes:
@@ -13,6 +13,14 @@ metadata:
 # Brief2Ship
 
 Find an existing implementation, inspect its fit and make a supported reuse decision. Respect the user's selected technology, repository and task scope. Work alongside specialized tools and skills when their capabilities are needed.
+
+## From rough idea to local handoff (0.9+)
+
+For multi-step delivery, run `brief2ship status` on an existing project or `brief2ship start "IDEA"` in a fresh project directory. Skip ceremony for a narrow lookup. Translate approved voice notes, screenshots, sketches and documents into an outcome, `--need` and `--constraint` values; the CLI does not interpret media. Keep private details out of public searches. Ask only the open question if it materially changes work; record the real response with `answer`. Keep optional ideas out of scope. Use `--pattern` only with permission.
+
+Run bounded discovery before implementation, using relevant sources. Compare `solve --owned 'Tool=capability'`, `--native`, `--api` and `--receipt` inputs where useful. Confirm licensing, compatibility and actual task coverage. Prefer configuring an existing tool when sufficient; gaps are not permission to build from scratch.
+
+Build or configure the selected solution, exercise real acceptance cases, render visual outputs, inspect screenshots at target sizes and document defects. Use `verify --artifact FILE` with each `--pass ID=FILE` or `--fail ID=REASON` and visual `--review` notes. Repair and retest at most twice before reassessing the approach. Do not report evidence as independent judgment. Use `ship --instructions TEXT --output delivery.zip` only after checks pass. Inspect the archive. Shipping here is local, never permission to publish.
 
 ## Choose the appropriate scope
 

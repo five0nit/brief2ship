@@ -155,7 +155,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="permit explicit no-network Bubblewrap execution for --test-top candidates",
     )
+    discover.add_argument("--workers", type=int, choices=range(1, 5), default=3, help="concurrent sources; 1 for serial")
+    discover.add_argument("--reuse-cache", type=Path, help="trusted directory for public observations (24 h; no authenticated runs)")
     discover.set_defaults(handler=_run_discover)
+    from .workflow import register
+    register(commands)
     return parser
 
 
@@ -238,6 +242,10 @@ def _run_discover(args: argparse.Namespace) -> int:
     config.validate()
     output_dir = args.output or Path(tempfile.mkdtemp(prefix="brief2ship-discovery-"))
     options = {}
+    if args.reuse_cache:
+        options["observation_cache"] = args.reuse_cache
+    if args.workers != 3:
+        options["workers"] = args.workers
     if args.resume:
         options["resume_from"] = args.resume
     if args.progress or sys.stderr.isatty():

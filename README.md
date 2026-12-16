@@ -14,6 +14,17 @@ Brief2Ship is a dependency-free Python CLI and portable Agent Skill for **repo-f
 
 *Historical v0.6.2 dogfood receipt (not a v0.7.0 result): `local/brief2ship`, 70.50/100, inspected, `selective-reuse`. [Read the source transcript](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/assets/demo-transcript.txt) or [see more decision cases](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/case-studies.md).*
 
+## v0.9.0 (unreleased)
+
+Start in a fresh project folder. No account, model or network needed for intake:
+
+```sh
+brief2ship start "I need to follow up on outstanding quotes"
+brief2ship status
+```
+
+Use `answer` to resolve the next question, `solve` to compare alternatives, `verify` to record test evidence and `ship` to produce a local ZIP. Your agent still builds, tests and reviews the result. See the [project workflow](docs/workflow.md) for examples, privacy and performance controls.
+
 ## v0.8.0 (unreleased)
 
 This checkout includes requirement-aware decisions, stronger package retrieval,
