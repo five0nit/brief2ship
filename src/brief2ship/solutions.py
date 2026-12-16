@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 import shutil
+from collections import Counter
 from pathlib import Path
 
-from .brief import clean, read_object
+from .brief import clean, exclusions, label, read_object
 
 NATIVE = {
     "git": ["version control", "clone repository"],
@@ -16,15 +17,6 @@ NATIVE = {
     "curl": ["http request", "download file"],
     "zip": ["create zip"],
 }
-
-
-def label(value: str) -> str:
-    return " ".join(
-        re.sub(r"(?<=[a-z])(?=[A-Z])", " ", clean(value))
-        .casefold()
-        .replace("_", " ")
-        .split()
-    )
 
 
 def api_options(path: Path):
@@ -109,7 +101,8 @@ def reusable(path: Path):
 
 
 def solve(p: dict, args) -> dict:
-    needs = p["requirements"] or [p["outcome"]]
+    needs = p["scope"]["essential"]
+    banned = exclusions(p["constraints"])
     options = []
     skipped = []
     for spec in args.owned:
@@ -134,10 +127,24 @@ def solve(p: dict, args) -> dict:
         raise ValueError("malformed capability input") from exc
     if len(options) > 2000:
         raise ValueError("limit inputs to 2000 options")
-    available = []
+    # Only repeated owned declarations describe the same tool by name.
+    owned: dict[str, set[str]] = {}
+    grouped = []
     for kind, name, values in options:
         labels = {label(v) for v in values}
-        covered = [n for n in needs if label(n) in labels]
+        if kind == "owned":
+            if name in owned:
+                owned[name].update(labels)
+                continue
+            owned[name] = labels
+        grouped.append((kind, name, labels))
+    available = []
+    required = [(n, label(n)) for n in needs]
+    for kind, name, labels in grouped:
+        if any(value.rstrip(".!") in banned for value in labels):
+            skipped.append(name + ": capability conflicts with a constraint")
+            continue
+        covered = [n for n, key in required if key in labels]
         if covered:
             available.append(dict(kind=kind, name=name, covers=covered))
     missing = list(needs)
@@ -153,6 +160,13 @@ def solve(p: dict, args) -> dict:
         selected.append(best)
         available.remove(best)
         missing = rest
+    # Remove redundant picks in reverse order, keeping earlier ties stable.
+    counts = Counter(n for opt in selected for n in opt["covers"])
+    for i in range(len(selected) - 1, -1, -1):
+        covers = selected[i]["covers"]
+        if all(counts[n] > 1 for n in covers):
+            counts.subtract(covers)
+            available.append(selected.pop(i))
     if missing:
         route = "investigate"
     elif len(selected) > 1:

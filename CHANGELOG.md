@@ -2,6 +2,9 @@
 
 ## 0.9.0 - Unreleased
 
+- Recompute checks after clarification, block unresolved handoffs, and screen design and sign-in risks. Earlier preview v1 briefs require a fresh project and verification.
+- Respect explicit outcomes and direct exclusions, merge repeated owned tools and drop redundant selections.
+
 - Start from a rough idea, resume a local brief, answer material questions, and choose scope and acceptance checks by project type.
 - Compare owned tools, native utilities, local OpenAPI descriptions and discovery receipts before building.
 - Search providers concurrently with a serial option and opt-in public search cache. Add a wall-clock workflow benchmark.

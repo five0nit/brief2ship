@@ -3,7 +3,7 @@ import json
 import tempfile
 import unittest
 import zipfile
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -151,7 +151,8 @@ class Workflow(unittest.TestCase):
         self.assertEqual("investigate", self.data()["solution"]["route"])
 
     def test_visual_evidence(self):
-        import struct, zlib
+        import struct
+        import zlib
 
         def chunk(tag, payload):
             return (
@@ -187,3 +188,190 @@ class Workflow(unittest.TestCase):
         self.assertIn("Stale", self.call("status"))
         (self.root / "mobile").write_bytes(png(360)[:-1])
         self.call(*args, code=4)
+
+    def nonvisual_review(self):
+        args = ["verify", "--artifact", self.artifact]
+        for key in self.data()["checks"]:
+            if key not in ("mobile", "desktop", "pages"):
+                args += ["--pass", f"{key}={self.proof}"]
+        return args
+
+    def test_dashboard_equivalence(self):
+        task = "Open a dashboard and filter overdue quotes"
+        for via in ("direct", "answer", "outcome", "need"):
+            with self.subTest(via=via):
+                self.project = self.root / (via + ".json")
+                if via == "direct":
+                    self.call("start", task)
+                elif via == "answer":
+                    self.call("start", "Help my team")
+                    self.call("answer", task)
+                else:
+                    self.call("start", "Help my team", "--" + via, task)
+                self.assertEqual(self.data()["kind"], "dashboard")
+                self.assertIn("npm", self.data()["discovery_plan"]["sources"])
+                if self.data()["question"]:
+                    self.call("answer", "CRM")
+                self.assertTrue(
+                    {"data", "filters", "mobile", "desktop"}
+                    <= self.data()["checks"].keys()
+                )
+                self.assertIn(
+                    "mobile [missing evidence]",
+                    self.call(*self.nonvisual_review(), code=5),
+                )
+                out = self.root / "demo.zip"
+                self.call("ship", "--output", out, "--instructions", "Review", code=5)
+                self.assertFalse(out.exists())
+
+    def test_open_question_blocks_delivery(self):
+        self.call("start", "Help my team")
+        self.call("solve", "--owned", "ERP=help", code=5)
+        self.assertIn("answer", self.call(*self.nonvisual_review(), code=5))
+        self.assertFalse(self.data()["verification"])
+        self.assertEqual(self.data()["attempts"], 0)
+        self.assertNotIn("Ready to package", self.call("status"))
+        out = self.root / "demo.zip"
+        self.call("ship", "--output", out, "--instructions", "Review", code=5)
+        self.assertFalse(out.exists())
+        self.call("answer", "Sort author names with a script")
+        self.assertEqual(self.data()["mode"], "quick")
+        self.call(*self.nonvisual_review())
+        self.call("ship", "--output", out, "--instructions", "Review")
+
+    def test_quote_source_is_not_a_task_answer(self):
+        self.call("start", "Follow up outstanding quotes")
+        self.call(*self.nonvisual_review(), code=5)
+        self.assertEqual(self.data()["attempts"], 0)
+        self.call("answer", "Billing system")
+        self.assertIn("mobile", self.data()["checks"])
+        self.assertEqual(self.data()["mode"], "comprehensive")
+        self.assertIsNone(self.data()["question"])
+        self.assertIn("constraint1", self.data()["checks"])
+
+    def test_explicit_scope_beats_template(self):
+        total = "Show only the total count"
+        self.call(
+            "start",
+            "Count outstanding quotes from CSV",
+            "--outcome",
+            total,
+            "--constraint",
+            "Do not show customer contact details",
+        )
+        p = self.data()
+        self.assertEqual(p["scope"]["essential"], [total])
+        self.assertNotIn("mobile", p["checks"])
+        self.assertIn("constraint1", p["checks"])
+        self.assertNotIn("Show customer contact details", p["checks"].values())
+        for tool in (
+            "CRM=List outstanding quotes,Show customer contact details,Flag follow-ups due",
+            "CRM=" + total + ",Show customer contact details",
+        ):
+            self.call("solve", "--owned", tool)
+            self.assertEqual(self.data()["solution"]["route"], "investigate")
+        self.call(
+            "solve",
+            "--owned",
+            "CRM=" + total,
+            "--owned",
+            "CRM=Show customer contact details",
+        )
+        self.assertEqual(self.data()["solution"]["route"], "investigate")
+        self.call("solve", "--owned", "Counter=" + total)
+        self.assertEqual(self.data()["solution"]["route"], "no-build")
+
+    def test_constraints_and_outcome_with_explicit_needs(self):
+        self.call(
+            "start",
+            "Export",
+            "--need",
+            "Show contacts",
+            "--constraint",
+            "Never show contacts",
+            code=4,
+        )
+        self.assertFalse(self.project.exists())
+        self.call(
+            "start", "Export", "--need", "List invoices", "--outcome", "Export CSV"
+        )
+        self.call("solve", "--owned", "ERP=List invoices")
+        self.assertEqual(self.data()["solution"]["missing"], ["Export CSV"])
+
+    def test_risk_fields(self):
+        for i, phrase in enumerate(
+            (
+                "Include login and checkout",
+                "sign-in",
+                "sign in",
+                "authorization",
+                "authentication",
+            )
+        ):
+            with self.subTest(phrase=phrase):
+                self.project = self.root / f"risk{i}.json"
+                self.call(
+                    "start", "Small website", "--mode", "quick", "--design", phrase
+                )
+                self.assertTrue({"risk", "rollback"} <= self.data()["checks"].keys())
+        self.project = self.root / "names.json"
+        self.call("start", "Sort author names with a script")
+        self.assertEqual(self.data()["mode"], "quick")
+
+    def test_risk_after_answer(self):
+        self.call("start", "Help my team", "--mode", "quick")
+        self.call("answer", "Script for sign-in")
+        self.assertEqual(self.data()["mode"], "comprehensive")
+        self.assertIn("rollback", self.data()["checks"])
+
+    def test_merged_tool(self):
+        self.call(
+            "start",
+            "Automate invoice exports",
+            "--need",
+            "list invoices",
+            "--need",
+            "export csv",
+        )
+        self.call("solve", "--owned", "ERP=list invoices", "--owned", "ERP=export csv")
+        s = self.data()["solution"]
+        self.assertEqual(s["route"], "no-build")
+        self.assertEqual([c["name"] for c in s["components"]], ["ERP"])
+        self.assertEqual(s["components"][0]["covers"], ["list invoices", "export csv"])
+
+    def test_redundant_tool(self):
+        needs = [arg for n in "abcdef" for arg in ("--need", n)]
+        self.call("start", "Automate exports", *needs)
+        self.call(
+            "solve", "--owned", "A=a,b,c,d", "--owned", "B=a,b,e", "--owned", "C=c,d,f"
+        )
+        s = self.data()["solution"]
+        self.assertEqual([c["name"] for c in s["components"]], ["B", "C"])
+        self.assertEqual(s["missing"], [])
+
+    def test_stale_contract_fails_closed(self):
+        self.call("start", "Help my team")
+        p = self.data()
+        for change in (
+            {"question": None},
+            {"schema": "brief2ship-project-v1"},
+            {"scope": {"essential": []}},
+        ):
+            with self.subTest(change=change):
+                self.project.write_text(json.dumps({**p, **change}))
+                self.call("status", code=4)
+
+    def test_solution_change_requires_fresh_evidence(self):
+        self.call("start", "Sort names with a script")
+        self.call(*self.nonvisual_review())
+        self.call("solve", "--owned", "Sorter=Sort names with a script")
+        self.assertFalse(self.data()["verification"])
+        self.call(
+            "ship",
+            "--output",
+            self.root / "stale.zip",
+            "--instructions",
+            "Review",
+            code=5,
+        )
+        self.assertFalse((self.root / "stale.zip").exists())

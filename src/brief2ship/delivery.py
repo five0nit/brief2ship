@@ -113,6 +113,8 @@ def contract(p: dict) -> str:
 
 
 def verify(p: dict, args) -> bool:
+    if p["question"]:
+        return False
     if p["attempts"] >= 3:
         if not args.reassess:
             raise ValueError("retry limit: supply --reassess with a revised approach")
@@ -152,6 +154,8 @@ def verify(p: dict, args) -> bool:
 
 
 def current(p: dict, project: Path) -> tuple[str, bytes] | None:
+    if p["question"]:
+        return None
     v = p["verification"]
     try:
         if (
@@ -176,6 +180,9 @@ def current(p: dict, project: Path) -> tuple[str, bytes] | None:
 
 
 def ship(p: dict, args) -> int:
+    if p["question"]:
+        print("Not ready: use brief2ship answer before verification and delivery.")
+        return 5
     result = current(p, args.project)
     if not result:
         print("Not ready: missing, failed or stale evidence. Run verify again.")

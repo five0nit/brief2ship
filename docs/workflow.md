@@ -12,6 +12,12 @@ If the ERP already does both jobs, test that route before commissioning software
 
 `start` creates `brief2ship.json`; choose `--project PATH` on each command for a different file. Treat it and caches as private working data, not release files. `answer "..."` resolves an open question. Changes to the brief or solution require fresh verification. Supply `--audience`, `--outcome`, `--design`, repeated `--constraint`, `--reference` and `--accept` when known. A reference is a label, not a download. With consent, `--pattern` can carry over kind and design from another project, not its evidence.
 
+Resolve each question before `solve`, `verify` or `ship` (exit 5 while blocked). A task answer can lead to a second question about the data source. The request, outcome and needs determine the quality pack. Source answers add an acceptance check without replacing the task. Risk screening includes design, audience and answers; for example, sign-in raises even quick work to comprehensive. Review inferred checks yourself.
+
+An explicit outcome must be covered alongside declared needs. Quote follow-up suggestions are optional; a count-only request does not require a contact list. Direct prohibitions such as `--constraint "Do not show customer contact details"` exclude matching capability labels and block directly conflicting requirements. This does not detect paraphrases or enforce data permissions. Repeating the exact same owned tool name merges its labels. Redundant selections are pruned, not guaranteed globally minimal.
+
+**Earlier preview projects:** v1 files lack the declared inputs needed to replay the checks. Keep the old file, run `brief2ship start "Your task" --project fresh.json` with the original requirements and constraints, add `--project fresh.json` to subsequent commands, and verify again. Do not edit the schema field.
+
 ## Do only relevant work
 
 Choose `--mode quick`, `standard` or `comprehensive`, or let the brief route the work. Risk can raise the minimum. Modes guide the agent; they do not launch discovery. Use narrow public queries only when appropriate. For example:

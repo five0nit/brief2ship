@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-SCHEMA = "brief2ship-project-v1"
+SCHEMA = "brief2ship-project-v2"
 MODES = ("quick", "standard", "comprehensive")
 PACKS = {
     "script": {
@@ -43,7 +43,7 @@ MATCH = {
     "script": r"script|cli|utility|command.line",
     "document": r"document|pdf|report|proposal|presentation|spreadsheet",
 }
-RISK = r"\b(production|payments?|checkout|billing|auth\w*|log[ -]?in|passwords?|pii|sensitive|personal data|medical|integrat\w*|webhooks?|delete|credentials?|public deploy\w*)\b"
+RISK = r"\b(production|payments?|checkout|billing|auth|auth[zn]|authenticat\w*|authori[sz]\w*|oauth2?|sso|(?:log|sign)[\s-]?in|passwords?|pii|sensitive|personal data|medical|integrat\w*|webhooks?|delete|credentials?|public deploy\w*)\b"
 
 
 def read_object(path: Path) -> dict:
@@ -80,10 +80,12 @@ def checks(p: dict) -> dict[str, str]:
         ("acceptance", "accept"),
         ("constraints", "constraint"),
     ]:
-        if not isinstance(p[group], list):
-            raise ValueError("expected list for " + group)
         for i, item in enumerate(p[group], 1):
             result[f"{prefix}{i}"] = clean(item)
+    if "source_answer" in p:
+        result[f"constraint{len(p['constraints']) + 1}"] = clean(
+            "Use the specified source: " + clean(p["source_answer"])
+        )
     if p["kind"] in VISUAL:
         result.update(
             mobile="Inspect narrow phone screenshot: readable, no overlap, usable controls.",
@@ -102,21 +104,17 @@ def checks(p: dict) -> dict[str, str]:
 
 
 def risk(p: dict) -> bool:
-    return bool(
-        re.search(
-            RISK,
-            " ".join(
-                [
-                    p["request"],
-                    p["outcome"],
-                    *p["requirements"],
-                    *p["acceptance"],
-                    *p["constraints"],
-                ]
-            ),
-            re.I,
-        )
-    )
+    fields = [
+        p["request"],
+        p["outcome"],
+        p["design"],
+        clean(p["audience"]),
+        p.get("source_answer", ""),
+        *p["requirements"],
+        *p["acceptance"],
+        *p["constraints"],
+    ]
+    return any(re.search(RISK, field, re.IGNORECASE) for field in fields)
 
 
 def read_project(path: Path) -> dict:
@@ -124,16 +122,15 @@ def read_project(path: Path) -> dict:
     try:
         clean(p["request"])
         clean(p["design"])
-        if not isinstance(p["scope"], dict):
-            raise ValueError("invalid scope")
-        plan = p["discovery_plan"]
-        if (
-            not isinstance(plan["sources"], list)
-            or type(plan["inspect_top"]) is not int
-        ):
-            raise ValueError("invalid discovery plan")
-        for item in plan["sources"]:
-            clean(item)
+        if p.get("schema") != SCHEMA:
+            raise ValueError(
+                "outdated project; start a fresh project with --project PATH and reverify"
+            )
+        # Replay routing from declared inputs rather than trusting saved gates.
+        expected = dict(p)
+        derive(expected)
+        if expected != p:
+            raise ValueError("changed acceptance contract; start a fresh project")
         v = p["verification"]
         if not all(isinstance(v.get(k, {}), dict) for k in ("failed", "passed")):
             raise ValueError("invalid verification")
@@ -148,11 +145,7 @@ def read_project(path: Path) -> dict:
             for item in [*solution["missing"], *solution["skipped"]]:
                 clean(item)
         if (
-            p["schema"] == SCHEMA
-            and p["mode"] in MODES
-            and p["checks"] == checks(p)
-            and (not risk(p) or p["mode"] == "comprehensive")
-            and isinstance(p["verification"], dict)
+            isinstance(p["verification"], dict)
             and isinstance(p["solution"], dict)
             and isinstance(p["history"], list)
             and type(p["attempts"]) is int
@@ -166,58 +159,45 @@ def read_project(path: Path) -> dict:
     )
 
 
-def intake(args) -> dict:
-    text = clean(args.idea)
-    pattern = read_project(args.pattern) if args.pattern else {}
-    quote = bool(
-        re.search(r"\b(quot(?:e|es|ations?)|estimates?)\b", text, re.I)
-        and re.search(r"follow[ -]?up|outstanding|overdue", text, re.I)
+def label(value: str) -> str:
+    return " ".join(
+        re.sub(r"(?<=[a-z])(?=[A-Z])", " ", clean(value))
+        .casefold()
+        .replace("_", " ")
+        .split()
     )
-    detected = next(
-        (k for k, v in MATCH.items() if re.search(r"\b(" + v + r")\b", text, re.I)),
-        None,
-    )
-    kind = (
-        args.kind
-        or pattern.get("kind")
-        or detected
-        or ("dashboard" if quote else "general")
-    )
-    small = kind == "script" or re.search(
-        r"\b(typo|rename|small fix|minor edit)\b", text, re.I
-    )
-    needs = list(dict.fromkeys(map(clean, args.need)))
-    goals = (
-        [
-            "List outstanding quotes",
-            "Show customer contact details",
-            "Flag follow-ups due",
-        ]
-        if quote
-        else []
-    )
-    design = (
-        "Due-first mobile queue with one contact action per quote"
-        if quote
-        else (
-            "Lead with the primary task; reuse existing brand and accessible controls"
-            if kind in VISUAL
-            else "Show the result first, with actionable failure and recovery guidance"
+
+
+def exclusions(constraints: list[str]) -> set[str]:
+    """Only direct negative labels, not a general natural-language policy engine."""
+    banned = set()
+    for item in constraints:
+        match = re.fullmatch(
+            r"(?:do not|don't|never|must not|no|without) (.+)", label(item)
         )
-    )
-    outcome = (
-        "Identify overdue quotes and the next customer contact in one view"
-        if quote
-        else text
-    )
+        if match:
+            banned.add(match[1].rstrip(".!"))
+    return banned
+
+
+TASK = "What is the first task someone must be able to complete?"
+SOURCE = "Where are your quotes currently stored?"
+
+
+def intake(args) -> dict:
+    pattern = read_project(args.pattern) if args.pattern else {}
     p = dict(
         schema=SCHEMA,
-        request=text,
-        outcome=clean(args.outcome or outcome),
-        kind=kind,
+        request=clean(args.idea),
+        requested_kind=args.kind,
+        pattern_kind=pattern.get("kind"),
+        requested_mode=args.mode,
+        requested_design=pattern.get("design")
+        if args.design is None
+        else clean(args.design),
+        stated_outcome=None if args.outcome is None else clean(args.outcome),
         audience=clean(args.audience or "Requester (assumed)"),
-        design=clean(args.design or pattern.get("design") or design),
-        requirements=needs or goals,
+        requirements=list(dict.fromkeys(map(clean, args.need))),
         constraints=list(map(clean, args.constraint)),
         acceptance=list(map(clean, args.accept)),
         references=list(map(clean, args.reference)),
@@ -228,59 +208,146 @@ def intake(args) -> dict:
         assumptions=[
             "Keep existing systems and avoid new subscriptions unless needed."
         ],
-        question=None,
     )
-    p["mode"] = (
-        "comprehensive" if risk(p) else args.mode or ("quick" if small else "standard")
-    )
-    if (
-        quote
-        and not re.search(
-            r"\b(in|from|using|via)\s+\S+|\b(crm|sheets|excel|csv)\b", text, re.I
-        )
-        and not args.reference
-    ):
-        p["question"] = "Where are your quotes currently stored?"
-    elif kind == "general" and not needs and not args.outcome and not small:
-        p["question"] = "What is the first task someone must be able to complete?"
-    p["scope"] = {
-        "essential": p["requirements"] or [p["outcome"]],
-        "recommended": ["Draft a follow-up for review"]
-        if quote
-        else [next(iter(PACKS[kind].values()))],
-        "optional": ["Conversion analytics"] if quote else [],
-        "future": ["Automated scheduling"] if quote else [],
-    }
-    plan_checks(p)
+    derive(p)
     return p
 
 
-def answer(p: dict, response: str) -> None:
-    if not p.get("question"):
-        raise ValueError("no open question")
-    response = clean(response)
-    if p["kind"] == "general":
-        p["outcome"] = response
-        p["scope"]["essential"] = [response]
-    else:
-        p["constraints"].append("Use the specified source: " + response)
-    p.update(question=None, answer=response, solution={}, verification={})
-    if risk(p):
-        p["mode"] = "comprehensive"
+def derive(p: dict) -> None:
+    """One routing path for start, clarification and saved-contract validation."""
+    requested = p["requested_kind"]
+    mode = p["requested_mode"]
+    if (requested is not None and requested not in PACKS) or (
+        mode is not None and mode not in MODES
+    ):
+        raise ValueError("invalid kind or mode")
+    for group in ("references", "requirements", "constraints", "acceptance"):
+        if not isinstance(p[group], list):
+            raise ValueError("expected list for " + group)
+    for ref in p["references"]:
+        clean(ref)
+    needs = p["requirements"]
+    stated = p["stated_outcome"]
+    outcome = clean(stated) if stated is not None else clean(p["request"])
+    text = "\n".join([p["request"], outcome, *needs])
+    quote = bool(
+        re.search(r"\b(quot(?:e|es|ations?)|estimates?)\b", text, re.IGNORECASE)
+        and re.search(r"follow[ -]?up|outstanding|overdue", text, re.IGNORECASE)
+    )
+    if "source_answer" in p and not quote:
+        raise ValueError("unexpected quote source")
+    detected = next(
+        (
+            k
+            for k, v in MATCH.items()
+            if re.search(r"\b(" + v + r")\b", text, re.IGNORECASE)
+        ),
+        None,
+    )
+    # The follow-up template is a suggestion, never a source of mandatory features.
+    suggest = (
+        quote
+        and not (
+            stated
+            or needs
+            or p["constraints"]
+            or p["acceptance"]
+            or requested
+            or p["requested_design"]
+        )
+        and not re.search(
+            r"\b(count|total|only|without|no|never|not)\b", text, re.IGNORECASE
+        )
+    )
+    if detected in VISUAL and requested and requested not in VISUAL:
+        raise ValueError(
+            "visual task conflicts with --kind; clarify the brief before proceeding"
+        )
+    kind = (
+        requested
+        or detected
+        or p["pattern_kind"]
+        or ("dashboard" if suggest else "general")
+    )
+    small = kind == "script" or (
+        kind == "general"
+        and re.search(r"\b(typo|rename|small fix|minor edit)\b", text, re.IGNORECASE)
+    )
+    design = (
+        "Lead with the primary task; reuse existing brand and accessible controls"
+        if kind in VISUAL
+        else "Show the result first, with actionable failure and recovery guidance"
+    )
+    p.update(
+        kind=kind,
+        outcome=outcome,
+        design=design
+        if p["requested_design"] is None
+        else clean(p["requested_design"]),
+    )
+    p["mode"] = (
+        "comprehensive" if risk(p) else mode or ("quick" if small else "standard")
+    )
+    essential = list(dict.fromkeys([*needs, outcome] if stated or not needs else needs))
+    banned = exclusions(p["constraints"])
+    if any(
+        label(item).rstrip(".!") in banned for item in [*essential, *p["acceptance"]]
+    ):
+        raise ValueError(
+            "requirement conflicts with a constraint; clarify before proceeding"
+        )
+    p["question"] = None
+    if (
+        quote
+        and not p["references"]
+        and not p.get("source_answer")
+        and not re.search(
+            r"\b(in|from|using|via)\s+\S+|\b(crm|sheets|excel|csv)\b",
+            text,
+            re.IGNORECASE,
+        )
+    ):
+        p["question"] = SOURCE
+    elif kind == "general" and not needs and not stated and not small and not quote:
+        p["question"] = TASK
+    p["scope"] = {
+        "essential": essential,
+        "recommended": [next(iter(PACKS[kind].values()))],
+        "optional": ["List outstanding quotes", "Flag follow-ups due"]
+        if suggest
+        else [],
+        "future": ["Automated scheduling"] if suggest else [],
+    }
     plan_checks(p)
+
+
+def answer(p: dict, response: str) -> None:
+    response = clean(response)
+    if p["question"] == TASK:
+        p["stated_outcome"] = response
+    elif p["question"] == SOURCE:
+        p["source_answer"] = response
+    else:
+        raise ValueError("no open question")
+    p.update(solution={}, verification={}, attempts=0)
+    derive(p)
 
 
 def plan_checks(p: dict) -> None:
     kind = p["kind"]
-    text = p["request"] + " " + p.get("answer", "")
+    text = " ".join(
+        [p["request"], p["outcome"], *p["requirements"], p.get("source_answer", "")]
+    )
     sources = ["local"]
     if p["mode"] != "quick":
         sources += ["github"]
-        if kind in VISUAL or re.search(r"\b(node|javascript|typescript)\b", text, re.I):
+        if kind in VISUAL or re.search(
+            r"\b(node|javascript|typescript)\b", text, re.IGNORECASE
+        ):
             sources.append("npm")
-        if kind == "automation" or re.search(r"\bpython\b", text, re.I):
+        if kind == "automation" or re.search(r"\bpython\b", text, re.IGNORECASE):
             sources.append("pypi")
-        if re.search(r"\brust\b", text, re.I):
+        if re.search(r"\brust\b", text, re.IGNORECASE):
             sources.append("crates")
     p["discovery_plan"] = dict(
         sources=sources,

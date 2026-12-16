@@ -102,6 +102,8 @@ def show(p: dict, path: Path) -> None:
             "reported pass" if key in v.get("passed", {}) else "open"
         )
         print(f"{key} [{state}] {criterion}")
+    if p["question"]:
+        return
     if p["attempts"] >= 3:
         print("Stop and reassess before another review.")
     elif v and not v.get("failed"):
@@ -126,6 +128,9 @@ def run(args) -> int:
         return 0
     p = read_project(path)
     code = 0
+    if cmd in ("solve", "verify", "ship") and p["question"]:
+        show(p, path)
+        return 5
     if cmd == "ship":
         from .delivery import ship
 
