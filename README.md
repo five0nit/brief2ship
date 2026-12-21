@@ -12,55 +12,36 @@ Brief2Ship is a dependency-free Python CLI and portable Agent Skill for **repo-f
 
 ![Terminal demo showing Brief2Ship selecting the local repository for reuse after evidence scoring](https://raw.githubusercontent.com/five0nit/brief2ship/v0.6.2/docs/assets/brief2ship-demo.gif)
 
-*Historical v0.6.2 dogfood receipt (not a v0.7.0 result): `local/brief2ship`, 70.50/100, inspected, `selective-reuse`. [Read the source transcript](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/assets/demo-transcript.txt) or [see more decision cases](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/case-studies.md).*
+*Historical v0.6.2 dogfood receipt: `local/brief2ship`, 70.50/100, inspected, `selective-reuse`. [Read the source transcript](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/assets/demo-transcript.txt) or [see more decision cases](https://github.com/five0nit/brief2ship/blob/v0.6.2/docs/case-studies.md).*
 
-## v0.9.0 (unreleased)
+## Install v0.9.0 from GitHub
 
-Start in a fresh project folder. No account, model or network needed for intake:
+Use [uv](https://docs.astral.sh/uv/) with Python 3.11–3.13. Install or update from the [release wheel](https://github.com/five0nit/brief2ship/releases/download/v0.9.0/brief2ship-0.9.0-py3-none-any.whl):
+
+```sh
+uv tool install --reinstall https://github.com/five0nit/brief2ship/releases/download/v0.9.0/brief2ship-0.9.0-py3-none-any.whl
+brief2ship --version
+```
+
+[Latest release](https://github.com/five0nit/brief2ship/releases/latest) · [SHA256SUMS](https://github.com/five0nit/brief2ship/releases/download/v0.9.0/SHA256SUMS) · [Windows PowerShell setup](docs/windows-powershell.md)
+
+Start in a fresh project folder. Intake works offline without an account or model:
 
 ```sh
 brief2ship start "I need to follow up on outstanding quotes"
 brief2ship status
 ```
 
-Use `answer` to resolve the next question, `solve` to compare alternatives, `verify` to record test evidence and `ship` to produce a local ZIP. Your agent still builds, tests and reviews the result. See the [project workflow](docs/workflow.md) for examples, privacy and performance controls.
+Use `answer` to clarify the brief, `solve` to compare alternatives, `verify` to record test evidence and `ship` to produce a local ZIP. Your agent still builds, tests and reviews the result. For earlier v1 preview briefs, start a fresh project and verify again. See the [project workflow](docs/workflow.md).
 
-## v0.8.0 (unreleased)
-
-This checkout includes requirement-aware decisions, stronger package retrieval,
-inspection failure isolation, retry checkpoints and a simpler first run.
-Install this update from the repository checkout or extracted source directory:
-
-```text
-uv tool install .
-brief2ship discover "Python retry library with exponential backoff" --sources github,pypi --text
-```
-
-The CLI creates an output directory and performs up to two static inspections.
-Use `--summary` for JSON, or `--progress` to report progress on stderr.
-See [the update and migration guide](docs/update-0.8.0.md) for retry behavior,
-compatibility changes, limitations and validation. The versioned installation
-commands below install the previous published GitHub release, v0.7.0.
-
-## v0.7.0 — reliable reuse decisions
-
-This release adds reliable reuse decisions: explicit `inconclusive` outcomes,
-intent-preserving queries, complete evidence receipts, and `--summary` JSON output.
-Discovery receipt and scoring contracts are now v2. Read the
-[migration and decision guide](docs/code-discovery.md) before updating automation;
-exit `5` means insufficient evidence, not permission to build from scratch.
-For native Windows setup, see [PowerShell onboarding](docs/windows-powershell.md).
-
-Install **v0.7.0** using the tagged commands below. The demo above is explicitly
-pinned to v0.6.2 historical evidence; its result is not a v0.7.0 claim.
-PyPI publication remains separate from the GitHub release.
+Discovery now supports requirement-aware decisions, retry checkpoints and parallel providers. Use `--summary` for JSON or `--text` for a short report. Exit `5` means `inconclusive`: insufficient evidence, not permission to build from scratch. See the [decision guide](docs/code-discovery.md) and [discovery migration notes](docs/update-0.8.0.md).
 
 ## 30-second quickstart
 
 Run the tagged release without a permanent install:
 
 ```bash
-uvx --from git+https://github.com/five0nit/brief2ship.git@v0.7.0 \
+uvx --from git+https://github.com/five0nit/brief2ship.git@v0.9.0 \
   brief2ship discover "local robots-aware web scraper" \
   --sources github,pypi,npm,crates,huggingface \
   --limit 5 --inspect-top 2 \
@@ -70,7 +51,7 @@ uvx --from git+https://github.com/five0nit/brief2ship.git@v0.7.0 \
 Add a bounded local workspace to the same comparison:
 
 ```bash
-uvx --from git+https://github.com/five0nit/brief2ship.git@v0.7.0 \
+uvx --from git+https://github.com/five0nit/brief2ship.git@v0.9.0 \
   brief2ship discover "local robots-aware web scraper" \
   --local /path/to/scoped/workspace \
   --sources local,github,pypi,npm,crates,huggingface \
@@ -137,29 +118,16 @@ Brief2Ship inspects manifests, dependency declarations, licenses, tests, CI, doc
 ### Versioned GitHub release
 
 ```bash
-uv tool install git+https://github.com/five0nit/brief2ship.git@v0.7.0
+uv tool install git+https://github.com/five0nit/brief2ship.git@v0.9.0
 brief2ship doctor
 ```
 
-### PyPI — pending first trusted publication
+### Optional local extraction
 
-The release workflow is ready for keyless PyPI Trusted Publishing. After the maintainer completes PyPI's one-time pending-publisher setup and the tagged workflow is verified, these shorter commands become available:
-
-```bash
-uv tool install brief2ship
-brief2ship doctor
-```
-
-One-off execution:
+PyPI publication is separate from GitHub Releases. To include Trafilatura with the GitHub build:
 
 ```bash
-uvx brief2ship --version
-```
-
-With optional local Trafilatura extraction:
-
-```bash
-uv tool install --with 'trafilatura>=2.1,<3' brief2ship
+uv tool install --reinstall --with 'trafilatura>=2.1,<3' https://github.com/five0nit/brief2ship/releases/download/v0.9.0/brief2ship-0.9.0-py3-none-any.whl
 ```
 
 ### Local development
@@ -183,13 +151,13 @@ Brief2Ship follows the open [Agent Skills specification](https://agentskills.io/
 GitHub CLI 2.90 or newer can install the tagged skill for supported agent hosts:
 
 ```bash
-gh skill install five0nit/brief2ship brief2ship@v0.7.0
+gh skill install five0nit/brief2ship brief2ship@v0.9.0
 ```
 
 Example host-specific installation:
 
 ```bash
-gh skill install five0nit/brief2ship brief2ship@v0.7.0 \
+gh skill install five0nit/brief2ship brief2ship@v0.9.0 \
   --agent claude-code --scope user
 ```
 
@@ -214,7 +182,7 @@ Default profile:
 
 ```bash
 hermes skills install \
-  https://raw.githubusercontent.com/five0nit/brief2ship/v0.7.0/skills/brief2ship/SKILL.md \
+  https://raw.githubusercontent.com/five0nit/brief2ship/v0.9.0/skills/brief2ship/SKILL.md \
   --category software-development \
   --yes
 ```
@@ -224,7 +192,7 @@ Named profile:
 ```bash
 hermes profile create qa --no-alias --no-skills
 hermes --profile qa skills install \
-  https://raw.githubusercontent.com/five0nit/brief2ship/v0.7.0/skills/brief2ship/SKILL.md \
+  https://raw.githubusercontent.com/five0nit/brief2ship/v0.9.0/skills/brief2ship/SKILL.md \
   --category software-development \
   --yes
 hermes --profile qa skills list
@@ -294,14 +262,7 @@ See [docs/free-scraping.md](docs/free-scraping.md) and [docs/code-discovery.md](
 
 ## Proof and trust
 
-The v0.7.0 implementation passed local verification:
-
-- 191 tests on Python 3.11, 3.12, and 3.13;
-- native Windows validation, with four platform-specific skips;
-- 24/24 synthetic decision-regression cases (not real-world accuracy claims);
-- Ruff critical selectors and Pyright with 0 errors and 0 warnings;
-- clean installed-wheel and extracted-sdist checks;
-- independent review and a live five-source discovery probe.
+Run `python scripts/validate-release.py` from a source checkout to run the offline tests and synthetic decision benchmark. Synthetic cases are regression checks, not real-world accuracy measurements.
 
 GitHub Actions runs the Linux/Windows matrix and optional Trafilatura adapter on
 pull requests and `main`; inspect the CI badge for the current hosted result.

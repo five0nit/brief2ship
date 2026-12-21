@@ -1,16 +1,15 @@
 # Changelog
 
-## 0.9.0 - Unreleased
+## 0.9.0 - 2026-12-22
 
 - Recompute checks after clarification, block unresolved handoffs, and screen design and sign-in risks. Earlier preview v1 briefs require a fresh project and verification.
 - Respect explicit outcomes and direct exclusions, merge repeated owned tools and drop redundant selections.
-
 - Start from a rough idea, resume a local brief, answer material questions, and choose scope and acceptance checks by project type.
 - Compare owned tools, native utilities, local OpenAPI descriptions and discovery receipts before building.
 - Search providers concurrently with a serial option and opt-in public search cache. Add a wall-clock workflow benchmark.
 - Bind local handoff to artifact and evidence hashes, including PNGs and review notes for visual checks. Limit refinement before reassessment.
 
-## 0.8.0 - Unreleased
+## 0.8.0 - Source preview included in 0.9.0
 
 - Restore exact and topic PyPI retrieval, with live cold, warm and resume checks before publishing a verified wheel.
 - Distinguish local checkouts and inspected snapshots from their Git origin and base commit, preserving case-sensitive paths.
@@ -26,7 +25,7 @@
 - Keep detected negated/optional target requirements and unresolved dependency includes or unsupported declarations unknown rather than authorizing false negative decisions.
 - Include pinned version/commit, original source observation times, and structured requirement results/evidence in human-readable handoffs.
 
-This source package is an unpublished update based on v0.7.0; no v0.8.0 tag or PyPI publication is claimed.
+These changes shipped with v0.9.0 rather than as a separate v0.8.0 release.
 
 ## 0.7.0 - 2026-09-05
 

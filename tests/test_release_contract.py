@@ -258,6 +258,13 @@ class ReleaseContractTests(unittest.TestCase):
             self.assertNotIn(f"brief2ship@v{version}", readme)
         else:
             self.assertIn(f"brief2ship@v{version}", readme)
+            self.assertIn(f"brief2ship.git@v{version}", readme)
+            self.assertIn(f"/v{version}/skills/brief2ship/SKILL.md", readme)
+            release = f"https://github.com/five0nit/brief2ship/releases/download/v{version}/"
+            self.assertIn(f"{release}brief2ship-{version}-py3-none-any.whl", readme)
+            self.assertIn(f"{release}SHA256SUMS", readme)
+            windows = (ROOT / "docs/windows-powershell.md").read_text(encoding="utf-8")
+            self.assertIn(f"git clone --branch v{version} ", windows)
         self.assertIn("npx skills add five0nit/brief2ship --skill brief2ship", readme)
         self.assertIn("claude plugin install brief2ship@brief2ship", readme)
 
